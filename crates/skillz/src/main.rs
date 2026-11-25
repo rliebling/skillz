@@ -121,7 +121,7 @@ Examples:
         #[arg(value_name = "NAME", required = true)]
         names: Vec<String>,
         /// Target Library Binding name
-        #[arg(long)]
+        #[arg(short = 'l', long = "library")]
         library: Option<String>,
         /// All names must already exist in the Catalog (fail on create)
         #[arg(short = 'u', long = "update", conflicts_with = "create_only")]
@@ -151,7 +151,7 @@ Examples:
         #[arg(short = 't', long = "tag", required = true)]
         tags: Vec<String>,
         /// Target Library (defaults to the registered Library containing cwd)
-        #[arg(long)]
+        #[arg(short = 'l', long = "library")]
         library: Option<String>,
     },
     /// Report Installation Drift against Locks
@@ -244,7 +244,7 @@ Examples:
     /// List skills in this Project (default) or the bound Library Catalog
     List {
         /// Restrict to one Library Binding
-        #[arg(long)]
+        #[arg(short = 'l', long = "library")]
         library: Option<String>,
         /// Filter by tag (repeatable; comma-separated allowed; AND)
         #[arg(short = 't', long = "tag")]
@@ -282,7 +282,7 @@ Examples:
         #[arg(value_name = "NAME")]
         names: Vec<String>,
         /// Restrict / disambiguate Library Binding
-        #[arg(long)]
+        #[arg(short = 'l', long = "library")]
         library: Option<String>,
         /// Add all Catalog Entries matching tags (AND)
         #[arg(short = 't', long = "tag")]
@@ -533,7 +533,7 @@ enum ProjectCommands {
         #[arg(long = "from", value_name = "SOURCE")]
         from: Option<String>,
         /// Target Library Binding for import/adopt
-        #[arg(long)]
+        #[arg(short = 'l', long = "library")]
         library: Option<String>,
         /// Adopt leftover local skills: `name=upstream|authored|skip` (repeatable)
         #[arg(long = "adopt-local")]
@@ -1868,6 +1868,61 @@ mod tests {
                 assert_eq!(names, vec!["foo", "bar", "baz"]);
             }
             other => panic!("expected Add, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commands_accept_short_library_alias() {
+        let add = Cli::try_parse_from(["skillz", "add", "foo", "-l", "personal"]).unwrap();
+        match add.command {
+            Some(Commands::Add { library, .. }) => {
+                assert_eq!(library.as_deref(), Some("personal"));
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+
+        let publish =
+            Cli::try_parse_from(["skillz", "publish", "foo", "-l", "personal"]).unwrap();
+        match publish.command {
+            Some(Commands::Publish { library, .. }) => {
+                assert_eq!(library.as_deref(), Some("personal"));
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+
+        let tag = Cli::try_parse_from(["skillz", "tag", "foo", "-t", "tools", "-l", "personal"])
+            .unwrap();
+        match tag.command {
+            Some(Commands::Tag { library, .. }) => {
+                assert_eq!(library.as_deref(), Some("personal"));
+            }
+            other => panic!("expected Tag, got {other:?}"),
+        }
+
+        let list = Cli::try_parse_from(["skillz", "list", "-l", "personal"]).unwrap();
+        match list.command {
+            Some(Commands::List { library, .. }) => {
+                assert_eq!(library.as_deref(), Some("personal"));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        let import = Cli::try_parse_from([
+            "skillz",
+            "project",
+            "import",
+            "-l",
+            "personal",
+            "--dry-run",
+        ])
+        .unwrap();
+        match import.command {
+            Some(Commands::Project {
+                command: ProjectCommands::Import { library, .. },
+            }) => {
+                assert_eq!(library.as_deref(), Some("personal"));
+            }
+            other => panic!("expected project import, got {other:?}"),
         }
     }
 
