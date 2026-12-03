@@ -77,11 +77,23 @@ An explicit action that proposes an improved skill into a target Library's main 
 _Avoid_: sync, push back, auto-merge, libcommit (different step)
 
 **Drift**:
-A difference between a Project's Installation and the Library revision its Lock claims; not the happy path for lasting edits.
-_Avoid_: divergence (as the normal workflow), dirty copy
+A difference between an Installation and the content its Lock recorded. Not the happy path for lasting edits.
+_Avoid_: divergence (as the normal workflow), dirty copy, Stale Lock, Catalog currency
+
+**Stale Lock**:
+An Installation that still matches its Lock, while that Lock names an older Catalog revision than Library main.
+_Avoid_: Drift, out of date
+
+**Catalog currency**:
+Whether a GitHub Upstream Catalog Entry's pin is the newest revision of that skill on the forge. One fact about the Library, shared by every scope still Locked to that pin.
+_Avoid_: Drift, Stale Lock
+
+**Tool currency**:
+Whether the tool version a Lock observed is the tool available on this machine. A Tool-Provided Catalog Entry records the install template and does not record a version.
+_Avoid_: Catalog currency, Drift
 
 **Drift Report**:
-A review of detected Drift across Managed Projects; may offer Overlay Fork, Library Branch Lock, or Promote as explicit next actions — never a silent merge into a Library.
+A review, for one Lock scope, of Drift, Stale Locks, and Tool currency. It may offer an explicit next action and never silently merges into a Library.
 _Avoid_: sync job, auto-sync, cron merge
 
 **Library Branch Lock**:
