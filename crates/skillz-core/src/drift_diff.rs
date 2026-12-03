@@ -199,28 +199,54 @@ impl App {
                 let rec = install.ok_or_else(|| {
                     SkillzError::Message(format!("no Lock for `{}`", item.name))
                 })?;
-                self.examine_owned_update_preview(
-                    item,
-                    &install_path,
-                    rec,
-                    &reason,
-                    full_patch,
-                )
-            }
-            DriftReason::PendingReview { .. } | DriftReason::SquashFallout { .. } => {
-                let rec = install.ok_or_else(|| {
-                    SkillzError::Message(format!("no Lock for `{}`", item.name))
-                })?;
-                if rec.entry_kind == EntryKind::Owned {
-                    self.examine_owned_update_preview(
+                match rec.entry_kind {
+                    EntryKind::Owned => self.examine_owned_update_preview(
                         item,
                         &install_path,
                         rec,
                         &reason,
                         full_patch,
-                    )
-                } else {
-                    Ok(stub_soft_report(&item.name, &reason, install))
+                    ),
+                    EntryKind::Upstream if rec
+                        .source
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("github:")) => {
+                        self.examine_upstream_update_preview(
+                            item,
+                            &install_path,
+                            rec,
+                            &reason,
+                            full_patch,
+                        )
+                    }
+                    kind => Ok(unsupported_kind_report(&item.name, &reason, kind)),
+                }
+            }
+            DriftReason::PendingReview { .. } | DriftReason::SquashFallout { .. } => {
+                let rec = install.ok_or_else(|| {
+                    SkillzError::Message(format!("no Lock for `{}`", item.name))
+                })?;
+                match rec.entry_kind {
+                    EntryKind::Owned => self.examine_owned_update_preview(
+                        item,
+                        &install_path,
+                        rec,
+                        &reason,
+                        full_patch,
+                    ),
+                    EntryKind::Upstream if rec
+                        .source
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("github:")) => {
+                        self.examine_upstream_update_preview(
+                            item,
+                            &install_path,
+                            rec,
+                            &reason,
+                            full_patch,
+                        )
+                    }
+                    _ => Ok(stub_soft_report(&item.name, &reason, install)),
                 }
             }
         }
@@ -303,6 +329,48 @@ impl App {
             versions,
             dates,
             sections,
+        })
+    }
+
+    fn examine_upstream_update_preview(
+        &self,
+        item: &DriftItem,
+        install_path: &Path,
+        rec: &InstallationLock,
+        reason: &str,
+        full_patch: bool,
+    ) -> Result<DriftDiffReport> {
+        let installed_hash = skill::content_hash(install_path).ok();
+        let (versions, dates) =
+            upstream_github_meta(self, &item.name, rec, installed_hash.clone())?;
+        let note = upstream_soft_note(&item.reason, rec, &versions);
+        let (catalog_source, catalog_parsed) =
+            catalog_github_entry(self, &item.name, &rec.library)?;
+        let cache = self.paths.config_dir.join("cache");
+        let (baseline_dir, rev_label) =
+            materialize_github_pin(&cache, &catalog_parsed, &item.name)?;
+        let label = format!(
+            "installation vs Catalog pin ({catalog_source} @ {rev_label}) — what `update` would take"
+        );
+        let (body, stat) = tree_diff::diff_skill_trees(
+            baseline_dir.path(),
+            install_path,
+            &format!("catalog@{rev_label}"),
+            "installation",
+            full_patch,
+        )?;
+        Ok(DriftDiffReport {
+            name: item.name.clone(),
+            reason: reason.to_string(),
+            entry_kind: Some("upstream".into()),
+            note,
+            versions,
+            dates,
+            sections: vec![DriftDiffSection {
+                label,
+                body,
+                stat: Some(stat),
+            }],
         })
     }
 
@@ -797,6 +865,34 @@ fn normalize_rev(repo: &Path, rev: &str) -> Result<String> {
         .unwrap_or_else(|| rev.to_string()))
 }
 
+fn catalog_github_entry(
+    app: &App,
+    name: &str,
+    library: &str,
+) -> Result<(String, GithubSource)> {
+    let registry = app.load_registry()?;
+    let record = registry.libraries.get(library).ok_or_else(|| {
+        SkillzError::Message(format!("library `{library}` is not registered"))
+    })?;
+    let meta = LibraryMeta::load(&record.path)?;
+    let entry = meta
+        .upstream
+        .iter()
+        .find(|e| e.name == name)
+        .ok_or_else(|| {
+            SkillzError::Message(format!(
+                "upstream Catalog Entry `{name}` missing from library `{library}`"
+            ))
+        })?;
+    if !entry.source.starts_with("github:") {
+        return Err(SkillzError::Message(format!(
+            "Catalog Entry `{name}` is not a GitHub upstream source"
+        )));
+    }
+    let parsed = GithubSource::parse(&entry.source)?;
+    Ok((entry.source.clone(), parsed))
+}
+
 fn unsupported_kind_report(name: &str, reason: &str, kind: EntryKind) -> DriftDiffReport {
     let kind_s = match kind {
         EntryKind::Owned => "owned",
@@ -856,6 +952,35 @@ fn owned_soft_note(
                 "Lock rev is main tip"
             } else {
                 "Lock rev is not on main"
+            };
+            Some(format!(
+                "Pending review: Library `{library}`, branch `{branch}`, Lock rev `{rev}` ({main_line})"
+            ))
+        }
+        DriftReason::SquashFallout { recovery, .. } => Some(recovery.clone()),
+        _ => None,
+    }
+}
+
+fn upstream_soft_note(
+    reason: &DriftReason,
+    _rec: &InstallationLock,
+    versions: &DriftDiffVersions,
+) -> Option<String> {
+    match reason {
+        DriftReason::StaleLock { library } => Some(format!(
+            "Stale Lock: Installation matches Lock; Catalog pin on Library `{library}` has a newer revision — run `skillz update` to refresh."
+        )),
+        DriftReason::PendingReview {
+            library,
+            branch,
+            rev,
+        } => {
+            let on_main = versions.catalog_main_matches_lock == Some(true);
+            let main_line = if on_main {
+                "Lock pin matches Catalog main"
+            } else {
+                "Lock pin differs from Catalog main"
             };
             Some(format!(
                 "Pending review: Library `{library}`, branch `{branch}`, Lock rev `{rev}` ({main_line})"

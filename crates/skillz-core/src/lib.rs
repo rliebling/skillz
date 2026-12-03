@@ -1558,7 +1558,7 @@ impl App {
         let root = self.scope_skills_root(&config);
         let mut items = Self::drift_items_for(&root, &lock)?;
         self.append_branch_lock_status(&lock, &mut items)?;
-        self.append_owned_stale_lock_status(&lock, &root, &mut items)?;
+        self.append_stale_lock_status(&lock, &root, &mut items)?;
         self.attach_unlocked_suggestions(&mut items)?;
         Ok(items)
     }
@@ -1578,7 +1578,7 @@ impl App {
         let mut items = Self::drift_items_for(&root, &lock)?;
         // Branch-lock pending checks need registry paths from this App.
         self.append_branch_lock_status(&lock, &mut items)?;
-        self.append_owned_stale_lock_status(&lock, &root, &mut items)?;
+        self.append_stale_lock_status(&lock, &root, &mut items)?;
         if self.paths.cwd == project_root {
             self.attach_unlocked_suggestions(&mut items)?;
         }
@@ -1611,7 +1611,7 @@ impl App {
         Ok(())
     }
 
-    fn append_owned_stale_lock_status(
+    fn append_stale_lock_status(
         &self,
         lock: &ProjectLock,
         skills_root: &Path,
@@ -1628,7 +1628,11 @@ impl App {
             if hard.contains(name) || listed.contains(name) {
                 continue;
             }
-            if let Some(reason) = self.classify_owned_stale_lock(name, rec, skills_root)? {
+            let reason = match self.classify_owned_stale_lock(name, rec, skills_root)? {
+                Some(r) => Some(r),
+                None => self.classify_github_stale_lock(name, rec, skills_root)?,
+            };
+            if let Some(reason) = reason {
                 items.push(DriftItem {
                     name: name.clone(),
                     reason,
@@ -1687,6 +1691,66 @@ impl App {
                 library: rec.library.clone(),
             })),
             None => Ok(None),
+        }
+    }
+
+    /// GitHub Upstream still matches its Lock while the Catalog pin on Library main has moved.
+    fn classify_github_stale_lock(
+        &self,
+        name: &str,
+        rec: &InstallationLock,
+        skills_root: &Path,
+    ) -> Result<Option<DriftReason>> {
+        if rec.entry_kind != EntryKind::Upstream || rec.branch.is_some() {
+            return Ok(None);
+        }
+        let lock_source = match rec.source.as_deref().filter(|s| s.starts_with("github:")) {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        let install_path = skill::skill_dir(skills_root, name);
+        if !install_path.is_dir() {
+            return Ok(None);
+        }
+        let installed = skill::content_hash(&install_path)?;
+        if installed != rec.content_hash {
+            return Ok(None);
+        }
+        let lock_parsed = source::GithubSource::parse(lock_source)?;
+        let lock_rev = rec.rev.clone().or_else(|| lock_parsed.rev.clone());
+        let registry = self.load_registry()?;
+        let record = registry.libraries.get(&rec.library).ok_or_else(|| {
+            SkillzError::Message(format!(
+                "library `{}` is not in the local registry (needed to check stale lock for `{name}`)",
+                rec.library
+            ))
+        })?;
+        let meta = crate::library::LibraryMeta::load(&record.path)?;
+        let catalog_rev = meta
+            .upstream
+            .iter()
+            .find(|e| e.name == name)
+            .and_then(|e| source::GithubSource::parse(&e.source).ok())
+            .and_then(|p| p.rev.clone());
+        let cache = self.paths.config_dir.join("cache");
+        let repo = crate::fetch::ensure_github_checkout(&cache, &lock_parsed)?;
+        let pins_match = match (catalog_rev.as_deref(), lock_rev.as_deref()) {
+            (Some(c), Some(l)) => {
+                let nc = crate::fetch::git_rev_parse_commit(&repo, c)?
+                    .unwrap_or_else(|| c.to_string());
+                let nl = crate::fetch::git_rev_parse_commit(&repo, l)?
+                    .unwrap_or_else(|| l.to_string());
+                nc == nl
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if pins_match {
+            Ok(None)
+        } else {
+            Ok(Some(DriftReason::StaleLock {
+                library: rec.library.clone(),
+            }))
         }
     }
 
@@ -5104,6 +5168,115 @@ mod tests {
     }
 
     #[test]
+    fn github_stale_lock_soft_drift_diff_and_hash_stays_drift() {
+        let fx = Fixture::new();
+        fx.app()
+            .library_init(&fx.libs_dir.join("personal"), "personal", false)
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        let rev1 = seed_github_cache(&fx, "mattpocock", "skills");
+        let source_v1 = format!(
+            "github:mattpocock/skills/skills/engineering/grilling@{rev1}"
+        );
+        let mut meta = LibraryMeta::load(&fx.libs_dir.join("personal")).unwrap();
+        meta.upsert_upstream(crate::library::UpstreamEntry {
+            name: "grilling".into(),
+            source: source_v1.clone(),
+            tags: vec![],
+        });
+        meta.save(&fx.libs_dir.join("personal")).unwrap();
+
+        fx.app().add_skill("grilling", None).unwrap();
+        fx.app()
+            .libcommit_upstream("grilling", "personal", Some(&source_v1), &[])
+            .unwrap();
+
+        let cache_repo = fx
+            .config_dir
+            .join("cache/github/mattpocock/skills");
+        let skill_md = cache_repo.join("skills/engineering/grilling/SKILL.md");
+        fs::write(
+            &skill_md,
+            "---\nname: grilling\n---\n# grilling v2 upstream\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", cache_repo.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", cache_repo.to_str().unwrap(), "commit", "-m", "v2"])
+            .status()
+            .unwrap();
+        let rev2 = fetch::git_head_rev(&cache_repo)
+            .unwrap()
+            .expect("rev2");
+        let source_v2 = format!(
+            "github:mattpocock/skills/skills/engineering/grilling@{rev2}"
+        );
+        let mut meta = LibraryMeta::load(&fx.libs_dir.join("personal")).unwrap();
+        meta.upsert_upstream(crate::library::UpstreamEntry {
+            name: "grilling".into(),
+            source: source_v2,
+            tags: vec![],
+        });
+        meta.save(&fx.libs_dir.join("personal")).unwrap();
+
+        let install_path = fx.project_dir.join(".agents/skills/grilling/SKILL.md");
+        let before_install = fs::read_to_string(&install_path).unwrap();
+
+        let drift = fx.app().detect_drift().unwrap();
+        let stale = drift
+            .iter()
+            .find(|d| d.name == "grilling")
+            .expect("stale-lock row");
+        assert!(matches!(stale.reason, DriftReason::StaleLock { .. }));
+        assert!(!stale.reason.fails_check());
+
+        let reports = fx
+            .app()
+            .drift_diff_reports(&["grilling".into()], true)
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].entry_kind.as_deref(), Some("upstream"));
+        let text = reports[0].render_text();
+        assert!(text.contains("stale lock"));
+        assert!(text.contains("what `update` would take"));
+        assert!(text.contains("Catalog pin"));
+        assert!(
+            reports[0]
+                .sections
+                .iter()
+                .any(|s| s.body.contains("grilling v2 upstream")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read_to_string(&install_path).unwrap(),
+            before_install,
+            "drift diff must not modify Installation"
+        );
+
+        fs::write(
+            &install_path,
+            format!("{}\n# local edit\n", before_install),
+        )
+        .unwrap();
+        let drift = fx.app().detect_drift().unwrap();
+        assert!(
+            drift.iter().any(|d| {
+                d.name == "grilling" && matches!(d.reason, DriftReason::HashMismatch { .. })
+            }),
+            "hash mismatch stays Drift: {drift:?}"
+        );
+        assert!(
+            !drift.iter().any(|d| matches!(d.reason, DriftReason::StaleLock { .. })),
+            "hash mismatch must not be stale lock: {drift:?}"
+        );
+    }
+
+    #[test]
     fn owned_pending_review_drift_diff_vs_main() {
         let fx = Fixture::new();
         let lib = fx.libs_dir.join("team");
@@ -5501,19 +5674,22 @@ mod tests {
     }
 
     fn write_fake_tool(bin: &Path) {
+        write_fake_tool_version(bin, "9.9.9");
+    }
+
+    fn write_fake_tool_version(bin: &Path, version: &str) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::write(
-                bin,
+            let script = format!(
                 r#"#!/bin/sh
 set -e
 if [ "$1" = "--version" ]; then
-  echo "fake-tool 9.9.9"
+  echo "fake-tool {version}"
   exit 0
 fi
 if [ "$1" = "version" ]; then
-  echo "fake-tool 9.9.9"
+  echo "fake-tool {version}"
   exit 0
 fi
 if [ "$1" = "skill" ] && [ "$2" = "install" ] && [ "$3" = "--dir" ]; then
@@ -5524,16 +5700,16 @@ if [ "$1" = "skill" ] && [ "$2" = "install" ] && [ "$3" = "--dir" ]; then
 fi
 echo "unexpected args: $*" >&2
 exit 1
-"#,
-            )
-            .unwrap();
+"#
+            );
+            fs::write(bin, script).unwrap();
             let mut perms = fs::metadata(bin).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(bin, perms).unwrap();
         }
         #[cfg(not(unix))]
         {
-            let _ = bin;
+            let _ = (bin, version);
             panic!("cmd: tool tests require unix");
         }
     }
