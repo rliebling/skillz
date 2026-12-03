@@ -1,4 +1,4 @@
-//! Read-only `drift diff` examine for Owned Installations.
+//! Read-only `drift diff` examine for Managed Installations.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use tempfile::TempDir;
 
-use crate::library::SKILLS_DIR;
+use crate::fetch;
+use crate::library::{LibraryMeta, SKILLS_DIR};
 use crate::skill::{
     self, CatalogSuggestion, DriftItem, DriftReason, EntryKind, InstallationLock,
 };
+use crate::source::GithubSource;
 use crate::tree_diff::{self, DiffStat};
 use crate::vcs_ops;
 use crate::{App, Result, SkillzError};
@@ -165,23 +167,32 @@ impl App {
         let reason = item.reason.label().to_string();
         match &item.reason {
             DriftReason::Unlocked => self.examine_unlocked(&item.name, &install_path, item, full_patch),
-            DriftReason::MissingFiles => {
-                self.examine_missing_owned(&item.name, install, full_patch)
-            }
+            DriftReason::MissingFiles => match install.map(|i| i.entry_kind) {
+                Some(EntryKind::Upstream) => {
+                    self.examine_missing_upstream(&item.name, install, full_patch)
+                }
+                _ => self.examine_missing_owned(&item.name, install, full_patch),
+            },
             DriftReason::HashMismatch { .. } => {
                 let rec = install.ok_or_else(|| {
                     SkillzError::Message(format!("no Lock for `{}`", item.name))
                 })?;
-                if rec.entry_kind != EntryKind::Owned {
-                    Ok(unsupported_kind_report(&item.name, &reason, rec.entry_kind))
-                } else {
-                    self.examine_owned_hash_mismatch(
+                match rec.entry_kind {
+                    EntryKind::Owned => self.examine_owned_hash_mismatch(
                         &item.name,
                         &install_path,
                         rec,
                         &reason,
                         full_patch,
-                    )
+                    ),
+                    EntryKind::Upstream => self.examine_upstream_hash_mismatch(
+                        &item.name,
+                        &install_path,
+                        rec,
+                        &reason,
+                        full_patch,
+                    ),
+                    kind => Ok(unsupported_kind_report(&item.name, &reason, kind)),
                 }
             }
             DriftReason::PendingReview { .. } | DriftReason::SquashFallout { .. } => {
@@ -244,10 +255,17 @@ impl App {
                     "Catalog suggestion differs from installation".into()
                 }
             });
+        } else if let Some(CatalogSuggestion {
+            library,
+            kind: EntryKind::Upstream,
+            exact_match: _,
+        }) = sug
+        {
+            note = Some(format!(
+                "unlocked upstream skill; suggested Catalog Entry is in `{library}` (hash mismatch diff needs a Lock)"
+            ));
         } else if sug.is_some() {
-            note = Some(
-                "GitHub Upstream drift diff is not implemented yet (see z-y2j.4)".into(),
-            );
+            note = Some("unlocked skill with no diff baseline for this kind".into());
         } else {
             note = Some("no Catalog baseline for this unlocked skill".into());
         }
@@ -391,6 +409,81 @@ impl App {
             sections,
         })
     }
+
+    fn examine_missing_upstream(
+        &self,
+        name: &str,
+        install: Option<&InstallationLock>,
+        _full_patch: bool,
+    ) -> Result<DriftDiffReport> {
+        let rec = install.ok_or_else(|| SkillzError::Message(format!("no Lock for `{name}`")))?;
+        if rec.entry_kind != EntryKind::Upstream {
+            return Ok(unsupported_kind_report(name, "missing files", rec.entry_kind));
+        }
+        let source = rec.source.as_deref().ok_or_else(|| {
+            SkillzError::Message(format!("upstream Lock for `{name}` is missing source"))
+        })?;
+        if !source.starts_with("github:") {
+            return Ok(unsupported_kind_report(
+                name,
+                "missing files",
+                EntryKind::Upstream,
+            ));
+        }
+        let (versions, dates) = upstream_github_meta(self, name, rec, None)?;
+        Ok(DriftDiffReport {
+            name: name.to_string(),
+            reason: "missing files".into(),
+            entry_kind: Some("upstream".into()),
+            note: Some("installation files are missing".into()),
+            versions,
+            dates,
+            sections: Vec::new(),
+        })
+    }
+
+    fn examine_upstream_hash_mismatch(
+        &self,
+        name: &str,
+        install_path: &Path,
+        rec: &InstallationLock,
+        reason: &str,
+        full_patch: bool,
+    ) -> Result<DriftDiffReport> {
+        let source = rec.source.as_deref().ok_or_else(|| {
+            SkillzError::Message(format!("upstream Lock for `{name}` is missing source"))
+        })?;
+        if !source.starts_with("github:") {
+            return Ok(unsupported_kind_report(name, reason, EntryKind::Upstream));
+        }
+        let installed_hash = skill::content_hash(install_path).ok();
+        let (versions, dates) = upstream_github_meta(self, name, rec, installed_hash.clone())?;
+        let parsed = GithubSource::parse(source)?;
+        let cache = self.paths.config_dir.join("cache");
+        let (baseline_dir, rev_label) = materialize_github_pin(&cache, &parsed, name)?;
+        let lock_source = source;
+        let label = format!("installation vs Lock baseline ({lock_source} @ {rev_label})");
+        let (body, stat) = tree_diff::diff_skill_trees(
+            baseline_dir.path(),
+            install_path,
+            &format!("pin@{rev_label}"),
+            "installation",
+            full_patch,
+        )?;
+        Ok(DriftDiffReport {
+            name: name.to_string(),
+            reason: reason.to_string(),
+            entry_kind: Some("upstream".into()),
+            note: None,
+            versions,
+            dates,
+            sections: vec![DriftDiffSection {
+                label,
+                body,
+                stat: Some(stat),
+            }],
+        })
+    }
 }
 
 enum Baseline {
@@ -505,6 +598,100 @@ fn owned_meta(
     Ok((versions, dates))
 }
 
+fn materialize_github_pin(
+    cache: &Path,
+    parsed: &GithubSource,
+    skill_name: &str,
+) -> Result<(TempDir, String)> {
+    let _repo = fetch::ensure_github_checkout(cache, parsed)?;
+    let (skill_path, pinned) = fetch::resolve_github_skill(cache, parsed, Some(skill_name))?;
+    let rev_label = pinned
+        .rev
+        .clone()
+        .or_else(|| parsed.rev.clone())
+        .unwrap_or_else(|| "HEAD".into());
+    let temp = tempfile::tempdir().map_err(|e| {
+        SkillzError::Message(format!("tempdir for github pin baseline: {e}"))
+    })?;
+    skill::copy_skill_tree(&skill_path, temp.path())?;
+    Ok((temp, rev_label))
+}
+
+fn upstream_github_meta(
+    app: &App,
+    name: &str,
+    rec: &InstallationLock,
+    installed_hash: Option<String>,
+) -> Result<(DriftDiffVersions, DriftDiffDates)> {
+    let lock_source = rec
+        .source
+        .as_deref()
+        .ok_or_else(|| SkillzError::Message(format!("upstream Lock for `{name}` is missing source")))?;
+    let lock_parsed = GithubSource::parse(lock_source)?;
+    let lock_rev = rec.rev.clone().or_else(|| lock_parsed.rev.clone());
+
+    let registry = app.load_registry()?;
+    let record = registry.libraries.get(&rec.library).ok_or_else(|| {
+        SkillzError::Message(format!("library `{}` is not registered", rec.library))
+    })?;
+    let meta = LibraryMeta::load(&record.path)?;
+    let catalog_rev = meta
+        .upstream
+        .iter()
+        .find(|e| e.name == name)
+        .and_then(|e| GithubSource::parse(&e.source).ok())
+        .and_then(|p| p.rev.clone());
+
+    let cache = app.paths.config_dir.join("cache");
+    let repo = fetch::ensure_github_checkout(&cache, &lock_parsed)?;
+    let rev_for_date = lock_rev.as_deref().unwrap_or("HEAD");
+    let lock_rev_commit =
+        vcs_ops::commit_date_rfc3339(&repo, rev_for_date).ok().flatten();
+
+    let pins_match = match (catalog_rev.as_deref(), lock_rev.as_deref()) {
+        (Some(c), Some(l)) => normalize_rev(&repo, c)? == normalize_rev(&repo, l)?,
+        (None, None) => true,
+        _ => false,
+    };
+    let catalog_moved = !pins_match;
+    let library_main_commit = if catalog_moved {
+        catalog_rev
+            .as_deref()
+            .and_then(|r| vcs_ops::commit_date_rfc3339(&repo, r).ok())
+            .flatten()
+    } else {
+        None
+    };
+
+    let config = app.load_scope_config()?;
+    let install_path = skill::skill_dir(&app.scope_skills_root(&config), name);
+    let touched = if install_path.is_dir() {
+        skill::newest_mtime_rfc3339(&install_path)
+    } else {
+        None
+    };
+
+    let versions = DriftDiffVersions {
+        lock_hash: Some(rec.content_hash.clone()),
+        lock_rev: lock_rev.clone(),
+        installed_hash,
+        catalog_main_rev: catalog_rev,
+        catalog_main_matches_lock: Some(pins_match),
+    };
+    let dates = DriftDiffDates {
+        lock_rev_commit,
+        library_main_commit,
+        installation_last_touched: touched,
+        locked_at: rec.locked_at.clone(),
+    };
+    Ok((versions, dates))
+}
+
+fn normalize_rev(repo: &Path, rev: &str) -> Result<String> {
+    Ok(fetch::git_rev_parse_commit(repo, rev)?
+        .unwrap_or_else(|| rev.to_string()))
+}
+
 fn unsupported_kind_report(name: &str, reason: &str, kind: EntryKind) -> DriftDiffReport {
     let kind_s = match kind {
         EntryKind::Owned => "owned",
@@ -517,7 +704,8 @@ fn unsupported_kind_report(name: &str, reason: &str, kind: EntryKind) -> DriftDi
         entry_kind: Some(kind_s.into()),
         note: Some(match kind {
             EntryKind::Upstream => {
-                "GitHub Upstream drift diff is not implemented yet (see z-y2j.4)".into()
+                "Tool-Provided upstream drift diff is planned in z-y2j.6 (expected github:… Lock source)"
+                    .into()
             }
             EntryKind::Local => "Local membership has no content-hash baseline".into(),
             EntryKind::Owned => unreachable!(),

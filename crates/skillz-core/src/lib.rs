@@ -4967,6 +4967,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drift_diff_upstream_github_hash_mismatch() {
+        let fx = Fixture::new();
+        fx.app()
+            .library_init(&fx.libs_dir.join("personal"), "personal", false)
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        let rev = seed_github_cache(&fx, "mattpocock", "skills");
+        let mut meta = LibraryMeta::load(&fx.libs_dir.join("personal")).unwrap();
+        meta.upsert_upstream(crate::library::UpstreamEntry {
+            name: "grilling".into(),
+            source: format!("github:mattpocock/skills/skills/engineering/grilling@{rev}"),
+            tags: vec![],
+        });
+        meta.save(&fx.libs_dir.join("personal")).unwrap();
+
+        fx.app().add_skill("grilling", None).unwrap();
+        assert!(
+            !fx.libs_dir.join("personal/skills/grilling").exists(),
+            "upstream Catalog Entry must not vendor into Library"
+        );
+
+        let skill_path = fx.project_dir.join(".agents/skills/grilling/SKILL.md");
+        let before = fs::read_to_string(&skill_path).unwrap();
+        fs::write(&skill_path, format!("{before}\n# edited locally\n")).unwrap();
+        assert_eq!(fx.app().detect_drift().unwrap().len(), 1);
+
+        let before_install = fs::read_to_string(&skill_path).unwrap();
+        let full = fx
+            .app()
+            .drift_diff_reports(&["grilling".into()], true)
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].entry_kind.as_deref(), Some("upstream"));
+        let text = full[0].render_text();
+        assert!(text.contains("hash mismatch"));
+        assert!(text.contains("Lock hash:"));
+        assert!(text.contains("Installed hash:"));
+        assert!(text.contains("lock rev commit:"));
+        assert!(text.contains("--- a/SKILL.md"));
+        assert!(full[0].sections[0].label.contains("Lock baseline"));
+        assert!(full[0].sections[0].label.contains(&rev));
+        assert_eq!(
+            fs::read_to_string(&skill_path).unwrap(),
+            before_install,
+            "drift diff must not modify Installation"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn drift_reports_unlocked_symlink_skill_tree() {
