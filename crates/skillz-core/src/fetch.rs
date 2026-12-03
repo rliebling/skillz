@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::remote_refresh::RemoteRefresh;
 use crate::skill;
 use crate::source::GithubSource;
 use crate::{Result, SkillzError};
@@ -164,7 +165,7 @@ fn git_checkout_detached(repo: &Path, rev: &str) -> Result<()> {
 /// `git fetch origin <tag>` often updates only `FETCH_HEAD` without creating a
 /// local tag ref. Resolving via object id / `FETCH_HEAD` avoids treating the
 /// tag name as a pathspec (`git checkout --detach <unresolved>`).
-fn fetch_and_checkout_rev(repo: &Path, rev: &str) -> Result<()> {
+pub(crate) fn fetch_and_checkout_rev(repo: &Path, rev: &str) -> Result<()> {
     let fetch_ok = Command::new("git")
         .args(["-C"])
         .arg(repo)
@@ -217,39 +218,13 @@ pub fn resolve_local_skill_path(path: &Path) -> Result<PathBuf> {
 }
 
 /// Ensure a shallow clone of the GitHub repo exists under the skillz cache.
-pub fn ensure_github_checkout(cache_root: &Path, source: &GithubSource) -> Result<PathBuf> {
-    let dest = cache_root
-        .join("github")
-        .join(&source.owner)
-        .join(&source.repo);
-    if dest.join(".git").exists() || dest.join(".jj").is_dir() {
-        if let Some(rev) = &source.rev {
-            fetch_and_checkout_rev(&dest, rev)?;
-        }
-        return Ok(dest);
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            SkillzError::Message(format!(
-                "failed to create cache dir {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    let mut cmd = Command::new("git");
-    cmd.arg("clone").arg("--depth").arg("1");
+pub fn ensure_github_checkout(
+    refresh: &RemoteRefresh,
+    source: &GithubSource,
+) -> Result<PathBuf> {
+    let dest = refresh.ensure_forge(source)?;
     if let Some(rev) = &source.rev {
-        cmd.arg("--branch").arg(rev);
-    }
-    cmd.arg(source.clone_url()).arg(&dest);
-    let status = cmd
-        .status()
-        .map_err(|e| SkillzError::Message(format!("failed to run git clone: {e}")))?;
-    if !status.success() {
-        return Err(SkillzError::Message(format!(
-            "git clone failed for {}",
-            source.clone_url()
-        )));
+        fetch_and_checkout_rev(&dest, rev)?;
     }
     Ok(dest)
 }
@@ -296,11 +271,11 @@ pub fn origin_default_commit(repo: &Path) -> Result<String> {
 }
 
 pub fn resolve_github_skill(
-    cache_root: &Path,
+    refresh: &RemoteRefresh,
     source: &GithubSource,
     skill_name: Option<&str>,
 ) -> Result<(PathBuf, GithubSource)> {
-    let repo = ensure_github_checkout(cache_root, source)?;
+    let repo = ensure_github_checkout(refresh, source)?;
     let rev = git_head_rev(&repo)?.unwrap_or_else(|| "HEAD".into());
     let skill_path = if let Some(path) = &source.path {
         let candidate = repo.join(path);
@@ -414,7 +389,9 @@ mod tests {
         git(&upstream, &["add", "."]);
         git(&upstream, &["commit", "-m", "later"]);
 
-        let cache = tmp.path().join("cache");
+        let cfg = tmp.path().join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        let cache = cfg.join("cache");
         let dest = cache.join("github/acme/skills");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         let status = Command::new("git")
@@ -432,7 +409,8 @@ mod tests {
             path: None,
             rev: Some("v2.1.0".into()),
         };
-        let checked = ensure_github_checkout(&cache, &source).unwrap();
+        let refresh = RemoteRefresh::new(&cfg);
+        let checked = ensure_github_checkout(&refresh, &source).unwrap();
         assert_eq!(checked, dest);
         assert_eq!(git_head_rev(&dest).unwrap().as_deref(), Some(tagged.as_str()));
     }

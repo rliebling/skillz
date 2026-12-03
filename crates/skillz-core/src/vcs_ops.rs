@@ -285,14 +285,22 @@ pub fn is_ancestor_of_main(repo: &Path, rev: &str) -> Result<bool> {
 }
 
 /// Ensure `rev` exists locally; try fetching it from origin when missing.
-pub fn ensure_rev(repo: &Path, rev: &str) -> Result<()> {
+pub fn ensure_rev(
+    repo: &Path,
+    rev: &str,
+    refresh: Option<&crate::remote_refresh::RemoteRefresh>,
+) -> Result<()> {
     match infer_vcs(repo) {
         Some(Vcs::Git) => {
             if run_git_quiet(repo, &["cat-file", "-e", &format!("{rev}^{{commit}}")]).is_ok() {
                 return Ok(());
             }
             if git_has_any_remote(repo) {
-                fetch_remote(repo, "origin")?;
+                if let Some(r) = refresh {
+                    r.refresh_library(repo)?;
+                } else {
+                    fetch_remote(repo, "origin")?;
+                }
                 if run_git_quiet(repo, &["cat-file", "-e", &format!("{rev}^{{commit}}")]).is_ok()
                 {
                     return Ok(());
@@ -316,7 +324,11 @@ pub fn ensure_rev(repo: &Path, rev: &str) -> Result<()> {
                 return Ok(());
             }
             if jj_has_any_remote(repo) {
-                fetch_remote(repo, "origin")?;
+                if let Some(r) = refresh {
+                    r.refresh_library(repo)?;
+                } else {
+                    fetch_remote(repo, "origin")?;
+                }
                 if jj_rev_exists(repo, rev) {
                     return Ok(());
                 }

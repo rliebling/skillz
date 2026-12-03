@@ -364,9 +364,8 @@ impl App {
         let note = upstream_soft_note(&item.reason, rec, &versions);
         let (catalog_source, catalog_parsed) =
             catalog_github_entry(self, &item.name, &rec.library)?;
-        let cache = self.paths.config_dir.join("cache");
         let (baseline_dir, rev_label) =
-            materialize_github_pin(&cache, &catalog_parsed, &item.name)?;
+            materialize_github_pin(self.remote_refresh(), &catalog_parsed, &item.name)?;
         let label = format!(
             "installation vs Catalog pin ({catalog_source} @ {rev_label}) — what `update` would take"
         );
@@ -527,6 +526,7 @@ impl App {
         let mut note = None;
 
         let baseline = resolve_owned_baseline(
+            self.remote_refresh(),
             &record.path,
             vcs.is_some(),
             rec,
@@ -661,8 +661,7 @@ impl App {
         let installed_hash = skill::content_hash(install_path).ok();
         let (versions, dates) = upstream_github_meta(self, name, rec, installed_hash.clone())?;
         let parsed = GithubSource::parse(source)?;
-        let cache = self.paths.config_dir.join("cache");
-        let (baseline_dir, rev_label) = materialize_github_pin(&cache, &parsed, name)?;
+        let (baseline_dir, rev_label) = materialize_github_pin(self.remote_refresh(), &parsed, name)?;
         let lock_source = source;
         let label = format!("installation vs Lock baseline ({lock_source} @ {rev_label})");
         let (body, stat) = tree_diff::diff_skill_trees(
@@ -802,6 +801,7 @@ enum Baseline {
 }
 
 fn resolve_owned_baseline(
+    refresh: &crate::remote_refresh::RemoteRefresh,
     lib_path: &Path,
     has_vcs: bool,
     rec: &InstallationLock,
@@ -810,7 +810,7 @@ fn resolve_owned_baseline(
 ) -> Result<Baseline> {
     if let Some(rev) = rec.rev.as_deref() {
         if has_vcs {
-            let _ = vcs_ops::ensure_rev(lib_path, rev);
+            let _ = vcs_ops::ensure_rev(lib_path, rev, Some(refresh));
             let temp = tempfile::tempdir().map_err(|e| {
                 SkillzError::Message(format!("tempdir for baseline: {e}"))
             })?;
@@ -901,12 +901,12 @@ fn owned_meta(
 }
 
 fn materialize_github_pin(
-    cache: &Path,
+    refresh: &crate::remote_refresh::RemoteRefresh,
     parsed: &GithubSource,
     skill_name: &str,
 ) -> Result<(TempDir, String)> {
-    let _repo = fetch::ensure_github_checkout(cache, parsed)?;
-    let (skill_path, pinned) = fetch::resolve_github_skill(cache, parsed, Some(skill_name))?;
+    let _repo = fetch::ensure_github_checkout(refresh, parsed)?;
+    let (skill_path, pinned) = fetch::resolve_github_skill(refresh, parsed, Some(skill_name))?;
     let rev_label = pinned
         .rev
         .clone()
@@ -944,8 +944,7 @@ fn upstream_github_meta(
         .and_then(|e| GithubSource::parse(&e.source).ok())
         .and_then(|p| p.rev.clone());
 
-    let cache = app.paths.config_dir.join("cache");
-    let repo = fetch::ensure_github_checkout(&cache, &lock_parsed)?;
+    let repo = fetch::ensure_github_checkout(app.remote_refresh(), &lock_parsed)?;
     let rev_for_date = lock_rev.as_deref().unwrap_or("HEAD");
     let lock_rev_commit =
         vcs_ops::commit_date_rfc3339(&repo, rev_for_date).ok().flatten();

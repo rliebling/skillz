@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::fetch::{self, ensure_github_checkout};
 use crate::library::UpstreamEntry;
+use crate::remote_refresh::RemoteRefresh;
 use crate::source::GithubSource;
 use crate::vcs_ops;
 use crate::Result;
@@ -70,7 +71,7 @@ impl LibraryCatalogStatusReport {
 
 /// Build Catalog currency rows for GitHub Upstream entries in `library.toml` (Tool-Provided omitted).
 pub fn catalog_currency_rows(
-    cache_root: &Path,
+    refresh: &RemoteRefresh,
     upstream: &[UpstreamEntry],
 ) -> Result<Vec<CatalogCurrencyRow>> {
     let mut rows = Vec::new();
@@ -78,20 +79,20 @@ pub fn catalog_currency_rows(
         if !entry.source.starts_with("github:") {
             continue;
         }
-        rows.push(upstream_currency_row(cache_root, entry)?);
+        rows.push(upstream_currency_row(refresh, entry)?);
     }
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(rows)
 }
 
-fn upstream_currency_row(cache_root: &Path, entry: &UpstreamEntry) -> Result<CatalogCurrencyRow> {
+fn upstream_currency_row(refresh: &RemoteRefresh, entry: &UpstreamEntry) -> Result<CatalogCurrencyRow> {
     let parsed = GithubSource::parse(&entry.source)?;
     let pinned_label = parsed.rev.clone().unwrap_or_else(|| "—".into());
-    let repo = cache_github_repo(cache_root, &parsed);
-    ensure_github_checkout(cache_root, &parsed)?;
-    let (tip_rev, tip_date) = github_forge_tip(cache_root, &parsed, &entry.name)?;
-    let pinned_norm = normalize_rev(&repo, &pinned_label)?;
-    let tip_norm = normalize_rev(&repo, &tip_rev)?;
+    let repo_path = refresh.forge_repo_dir(&parsed);
+    ensure_github_checkout(refresh, &parsed)?;
+    let (tip_rev, tip_date) = github_forge_tip(refresh, &parsed, &entry.name)?;
+    let pinned_norm = normalize_rev(&repo_path, &pinned_label)?;
+    let tip_norm = normalize_rev(&repo_path, &tip_rev)?;
     Ok(CatalogCurrencyRow {
         name: entry.name.clone(),
         pinned_rev: pinned_label,
@@ -99,13 +100,6 @@ fn upstream_currency_row(cache_root: &Path, entry: &UpstreamEntry) -> Result<Cat
         tip_commit_date: tip_date,
         current: pinned_norm == tip_norm,
     })
-}
-
-fn cache_github_repo(cache_root: &Path, source: &GithubSource) -> std::path::PathBuf {
-    cache_root
-        .join("github")
-        .join(&source.owner)
-        .join(&source.repo)
 }
 
 fn normalize_rev(repo: &Path, rev: &str) -> Result<String> {
@@ -118,18 +112,17 @@ fn normalize_rev(repo: &Path, rev: &str) -> Result<String> {
 
 /// Newest revision of the skill on the forge default branch.
 fn github_forge_tip(
-    cache_root: &Path,
+    refresh: &RemoteRefresh,
     source: &GithubSource,
     skill_name: &str,
 ) -> Result<(String, Option<String>)> {
     let mut no_rev = source.clone();
     no_rev.rev = None;
-    let repo = ensure_github_checkout(cache_root, &no_rev)?;
-    fetch::try_fetch_origin(&repo)?;
+    let repo = ensure_github_checkout(refresh, &no_rev)?;
     let tip_rev = fetch::origin_default_commit(&repo)?;
     let mut at_tip = source.clone();
     at_tip.rev = Some(tip_rev.clone());
-    let (_, pinned) = fetch::resolve_github_skill(cache_root, &at_tip, Some(skill_name))?;
+    let (_, pinned) = fetch::resolve_github_skill(refresh, &at_tip, Some(skill_name))?;
     let commit = pinned.rev.unwrap_or(tip_rev);
     let date = vcs_ops::commit_date_rfc3339(&repo, &commit)?;
     Ok((commit, date))
@@ -146,8 +139,8 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
-  fn seed_repo(cache: &Path, owner: &str, repo: &str) -> (String, String) {
-        let dest = cache.join("github").join(owner).join(repo);
+    fn seed_repo(config: &Path, owner: &str, repo: &str) -> (String, String) {
+        let dest = config.join("cache/github").join(owner).join(repo);
         fs::create_dir_all(dest.join("skills/demo")).unwrap();
         fs::write(dest.join("skills/demo/SKILL.md"), "# v1\n").unwrap();
         git(&dest, &["init"]);
@@ -165,12 +158,13 @@ mod tests {
 
     #[test]
     fn catalog_currency_current_and_behind() {
-        let cache = tempfile::tempdir().unwrap();
-        let (rev1, rev2) = seed_repo(cache.path(), "owner", "repo");
+        let config = tempfile::tempdir().unwrap();
+        let (rev1, rev2) = seed_repo(config.path(), "owner", "repo");
         assert_ne!(rev1, rev2);
+        let refresh = RemoteRefresh::new(config.path());
 
         let behind = catalog_currency_rows(
-            cache.path(),
+            &refresh,
             &[UpstreamEntry {
                 name: "demo".into(),
                 source: format!("github:owner/repo/skills/demo@{rev1}"),
@@ -185,7 +179,7 @@ mod tests {
         assert!(behind[0].tip_commit_date.is_some());
 
         let current = catalog_currency_rows(
-            cache.path(),
+            &refresh,
             &[UpstreamEntry {
                 name: "demo".into(),
                 source: format!("github:owner/repo/skills/demo@{rev2}"),
@@ -198,9 +192,10 @@ mod tests {
 
     #[test]
     fn catalog_currency_skips_cmd_sources() {
-        let cache = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let refresh = RemoteRefresh::new(config.path());
         let rows = catalog_currency_rows(
-            cache.path(),
+            &refresh,
             &[UpstreamEntry {
                 name: "tool".into(),
                 source: "cmd:rexpad skill install --dir {dir}".into(),
@@ -209,6 +204,40 @@ mod tests {
         )
         .unwrap();
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn catalog_currency_dedupes_forge_refresh_for_one_repo() {
+        let config = tempfile::tempdir().unwrap();
+        let (rev1, rev2) = seed_repo(config.path(), "owner", "repo");
+        let forge_net = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh = RemoteRefresh::with_options(
+            config.path(),
+            crate::remote_refresh::RemoteRefreshOptions {
+                forge_network: Some(forge_net.clone()),
+                skip_forge_network: true,
+                force: Some(true),
+                ..Default::default()
+            },
+        );
+        let rows = catalog_currency_rows(
+            &refresh,
+            &[
+                UpstreamEntry {
+                    name: "a".into(),
+                    source: format!("github:owner/repo/skills/demo@{rev1}"),
+                    tags: vec![],
+                },
+                UpstreamEntry {
+                    name: "b".into(),
+                    source: format!("github:owner/repo/skills/demo@{rev2}"),
+                    tags: vec![],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(forge_net.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

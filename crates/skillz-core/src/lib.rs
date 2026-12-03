@@ -16,6 +16,7 @@ pub mod import;
 pub mod interactive;
 pub mod library;
 pub mod migrate;
+pub mod remote_refresh;
 pub mod project;
 pub mod registry;
 pub mod skill;
@@ -316,22 +317,48 @@ impl AddOutcome {
 }
 
 /// Application command API — the test seam for CLI and TUI.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct App {
     paths: SkillzPaths,
     scope: Scope,
+    remote_refresh: std::sync::Arc<remote_refresh::RemoteRefresh>,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("paths", &self.paths)
+            .field("scope", &self.scope)
+            .field("remote_refresh", &self.remote_refresh)
+            .finish()
+    }
 }
 
 impl App {
     pub fn new(paths: SkillzPaths) -> Self {
+        let config_dir = paths.config_dir.clone();
         Self {
             paths,
             scope: Scope::Project,
+            remote_refresh: std::sync::Arc::new(remote_refresh::RemoteRefresh::new(config_dir)),
         }
+    }
+
+    pub fn remote_refresh(&self) -> &remote_refresh::RemoteRefresh {
+        &self.remote_refresh
     }
 
     pub fn with_scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    /// Test seam: share injected [`RemoteRefresh`] (e.g. network counters).
+    pub fn with_remote_refresh(
+        mut self,
+        refresh: std::sync::Arc<remote_refresh::RemoteRefresh>,
+    ) -> Self {
+        self.remote_refresh = refresh;
         self
     }
 
@@ -469,8 +496,8 @@ impl App {
                 rec.library
             ))
         })?;
-        vcs_ops::fetch_remote(&record.path, "origin")?;
-        vcs_ops::ensure_rev(&record.path, &rev)?;
+        self.remote_refresh().refresh_library(&record.path)?;
+        vcs_ops::ensure_rev(&record.path, &rev, Some(self.remote_refresh()))?;
         if vcs_ops::is_ancestor_of_main(&record.path, &rev)? {
             return Ok(None);
         }
@@ -1673,7 +1700,7 @@ impl App {
         })?;
         let skill_rel = format!("{}/{}", crate::library::SKILLS_DIR, name);
         let main_skill_hash = if crate::vcs::infer_vcs(&record.path).is_some() {
-            vcs_ops::fetch_remote(&record.path, "origin")?;
+            self.remote_refresh().refresh_library(&record.path)?;
             let main_rev = vcs_ops::main_rev(&record.path)?;
             let temp = tempfile::tempdir().map_err(|e| {
                 SkillzError::Message(format!("tempdir for stale-lock check: {e}"))
@@ -1734,8 +1761,9 @@ impl App {
             .find(|e| e.name == name)
             .and_then(|e| source::GithubSource::parse(&e.source).ok())
             .and_then(|p| p.rev.clone());
-        let cache = self.paths.config_dir.join("cache");
-        let repo = crate::fetch::ensure_github_checkout(&cache, &lock_parsed)?;
+        let repo = self
+            .remote_refresh()
+            .ensure_forge(&lock_parsed)?;
         let pins_match = match (catalog_rev.as_deref(), lock_rev.as_deref()) {
             (Some(c), Some(l)) => {
                 let nc = crate::fetch::git_rev_parse_commit(&repo, c)?
@@ -2243,8 +2271,8 @@ impl App {
             ))
         })?;
         let meta = LibraryMeta::load(&record.path)?;
-        let cache = self.paths.config_dir.join("cache");
-        let rows = catalog_currency::catalog_currency_rows(&cache, &meta.upstream)?;
+        let rows =
+            catalog_currency::catalog_currency_rows(self.remote_refresh(), &meta.upstream)?;
         Ok(LibraryCatalogStatusReport {
             library_name: library_name.to_string(),
             rows,
@@ -2549,8 +2577,8 @@ impl App {
             (parsed.render(), Some(version))
         } else {
             let parsed = source::GithubSource::parse(source)?;
-            let cache = self.paths.config_dir.join("cache");
-            let (skill_path, pinned) = fetch::resolve_github_skill(&cache, &parsed, Some(name))?;
+            let (skill_path, pinned) =
+                fetch::resolve_github_skill(self.remote_refresh(), &parsed, Some(name))?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     SkillzError::Message(format!(
@@ -2656,9 +2684,8 @@ impl App {
 
         if source::GithubSource::looks_like_remote(source) {
             let parsed = source::GithubSource::parse_input(source)?;
-            let cache = self.paths.config_dir.join("cache");
             let (skill_path, pinned) =
-                fetch::resolve_github_skill(&cache, &parsed, skill_name)?;
+                fetch::resolve_github_skill(self.remote_refresh(), &parsed, skill_name)?;
             let dest = fetch::stage_skill(&skills_root, &skill_path, skill_name)?;
             // Stash pinned source beside the skill for publish (sidecar).
             let sidecar = dest.join(".skillz-source");
@@ -3362,7 +3389,7 @@ impl App {
                 install.library
             ))
         })?;
-        vcs_ops::fetch_remote(&record.path, "origin")?;
+        self.remote_refresh().refresh_library(&record.path)?;
         vcs_ops::checkout_main(&record.path)?;
         let main_rev = vcs_ops::main_rev(&record.path)?;
 
@@ -3723,8 +3750,7 @@ impl App {
     ) -> Result<Vec<LibraryImportCandidate>> {
         let _ = self.writable_registry_library(library_name)?;
         let parsed = source::GithubSource::parse_input(source)?;
-        let cache = self.paths.config_dir.join("cache");
-        let repo = fetch::ensure_github_checkout(&cache, &parsed)?;
+        let repo = fetch::ensure_github_checkout(self.remote_refresh(), &parsed)?;
         let rev = fetch::git_head_rev(&repo)?.unwrap_or_else(|| "HEAD".into());
 
         let search_rel = parsed.join_path_prefix(path_filter);
@@ -4972,6 +4998,25 @@ mod tests {
             "github  skill  mattpocock/skills  skills/productivity/grilling\n",
         )
         .unwrap();
+        seed_github_cache(&fx, "mattpocock", "skills");
+        let cache_repo = fx
+            .config_dir
+            .join("cache/github/mattpocock/skills");
+        let prod_grill = cache_repo.join("skills/productivity/grilling");
+        fs::create_dir_all(&prod_grill).unwrap();
+        fs::write(
+            prod_grill.join("SKILL.md"),
+            "---\nname: grilling\n---\n# g\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", cache_repo.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", cache_repo.to_str().unwrap(), "commit", "-m", "prod grilling"])
+            .status()
+            .unwrap();
 
         let plan = fx.app().project_import_dry_run().unwrap();
         assert_eq!(plan.skillfile_entries.len(), 1);
@@ -5078,6 +5123,74 @@ mod tests {
         assert_eq!(lock.overlay_from_library.as_deref(), Some("company"));
         assert!(lock.overlay_from_entry.is_some());
         assert!(personal.join("skills/grilling/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn detect_drift_one_library_refresh_for_many_branch_locks() {
+        use crate::remote_refresh::{RemoteRefresh, RemoteRefreshOptions};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app().library_init(&lib, "personal", false).unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        for args in [
+            &["add", "."][..],
+            &["commit", "-m", "skeleton"][..],
+        ] {
+            std::process::Command::new("git")
+                .args(["-C"])
+                .arg(&lib)
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        for name in ["skill-a", "skill-b", "skill-c"] {
+            fx.app().skill_new(name, &[]).unwrap();
+            fx.app()
+                .libcommit_authored(name, "personal", &[])
+                .unwrap();
+            for args in [&["add", "."][..], &["commit", "-m", "cat"][..]] {
+                std::process::Command::new("git")
+                    .args(["-C"])
+                    .arg(&lib)
+                    .args(args)
+                    .status()
+                    .unwrap();
+            }
+            let skill_md = fx
+                .project_dir
+                .join(".agents/skills")
+                .join(name)
+                .join("SKILL.md");
+            fs::write(&skill_md, format!("---\nname: {name}\n---\n# edit\n")).unwrap();
+            fx.app()
+                .libcommit_branch(name, None, Some("branch-lock"), &[])
+                .unwrap();
+        }
+        let lib_net = Arc::new(AtomicUsize::new(0));
+        let refresh = Arc::new(RemoteRefresh::with_options(
+            &fx.config_dir,
+            RemoteRefreshOptions {
+                library_network: Some(lib_net.clone()),
+                skip_library_network: true,
+                force: Some(true),
+                ..Default::default()
+            },
+        ));
+        let app = fx.app().with_remote_refresh(refresh);
+        let drift = app.detect_drift().unwrap();
+        assert!(
+            drift.iter()
+                .filter(|d| matches!(d.reason, DriftReason::PendingReview { .. }))
+                .count() >= 3,
+            "expected pending review rows: {drift:?}"
+        );
+        assert_eq!(lib_net.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -5942,9 +6055,11 @@ exit 1
         );
 
         let meta = LibraryMeta::load(&fx.libs_dir.join("personal")).unwrap();
-        let cache = fx.app().paths.config_dir.join("cache");
-        let currency =
-            catalog_currency::catalog_currency_rows(&cache, &meta.upstream).unwrap();
+        let currency = catalog_currency::catalog_currency_rows(
+            fx.app().remote_refresh(),
+            &meta.upstream,
+        )
+        .unwrap();
         assert!(
             currency.is_empty(),
             "Tool-Provided must not appear in library catalog currency: {currency:?}"
