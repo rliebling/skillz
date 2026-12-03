@@ -2904,8 +2904,22 @@ impl App {
             Contribution::Review => Some(review_publish_branch_name(names)),
             Contribution::Direct => None,
         };
+        let publish_changes: Vec<(String, bool)> = plans
+            .iter()
+            .map(|(name, plan)| {
+                let created = matches!(
+                    plan,
+                    Planned::CreateOwned | Planned::CreateUpstream { .. }
+                );
+                (name.clone(), created)
+            })
+            .collect();
+        let publish_changes_refs: Vec<(&str, bool)> = publish_changes
+            .iter()
+            .map(|(n, c)| (n.as_str(), *c))
+            .collect();
         let msg = opts.message.clone().unwrap_or_else(|| {
-            publish_message::default_publish_commit_message(names)
+            publish_message::default_publish_commit_message(&publish_changes_refs)
         });
 
         if opts.dry_run {
@@ -3135,10 +3149,16 @@ impl App {
                 }
 
                 if pushed && !opts.no_pr {
-                    let title = publish_message::publish_commit_title(names);
+                    let title = publish_message::publish_commit_title(&publish_changes_refs);
+                    let pr_body = publish_message::publish_pr_body(&publish_changes_refs);
                     let pr_result = match &opts.mock_pr {
                         Some(r) => r.clone(),
-                        None => vcs_ops::try_open_merge_request(&lib_path, branch, &title),
+                        None => vcs_ops::try_open_merge_request(
+                            &lib_path,
+                            branch,
+                            &title,
+                            &pr_body,
+                        ),
                     };
                     match pr_result {
                         Ok(Some(url)) => {

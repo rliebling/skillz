@@ -404,6 +404,7 @@ pub fn try_open_merge_request(
     repo: &Path,
     branch: &str,
     title: &str,
+    body: &str,
 ) -> std::result::Result<Option<String>, String> {
     if which_bin("gh") {
         let output = Command::new("gh")
@@ -415,7 +416,7 @@ pub fn try_open_merge_request(
                 "--title",
                 title,
                 "--body",
-                "Created by skillz publish (review Library).",
+                body,
             ])
             .current_dir(repo)
             .output()
@@ -444,7 +445,7 @@ pub fn try_open_merge_request(
                 "--title",
                 title,
                 "--description",
-                "Created by skillz publish (review Library).",
+                body,
                 "--yes",
             ])
             .current_dir(repo)
