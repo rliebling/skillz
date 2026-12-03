@@ -54,9 +54,9 @@ rev = "0.1.0"
 [installations.source-control]
 library = "personal"
 entry_kind = "owned"
-content_hash = "sha256:ebf90e0842950f65d678e4d96c2d79d4fa9bb0f1961756763f5b274e982a68c6"
-rev = "b98037f5a6d61a72d922f47dc2a925dafd0a3b9f"
-branch = "skillz/source-control"
+content_hash = "sha256:e32da0222c7d5f40a6e4849aef6b2d5fbfea3f500e12f084ae0df948e960092a"
+rev = "db8feb7129cf1cd5b6bc48c499522837cf00307e"
+locked_at = "2026-12-03T21:53:16.254148Z"
 
 [installations.to-spec]
 library = "personal"

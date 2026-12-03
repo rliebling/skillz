@@ -28,8 +28,8 @@ pub mod tree_diff;
 
 pub use import::{AdoptAs, ImportPlan, SkillfileEntry};
 pub use migrate::{
-    CatalogMatch, MgmtState, MigrateAction, MigrateOptions, MigratePlan, MigratePromptAnswer,
-    MigrateSituationClass, MigrateSkillPlan,
+    menu_choices, CatalogMatch, MgmtState, MigrateAction, MigrateOptions, MigratePlan,
+    MigratePromptAnswer, MigrateSituationClass, MigrateSkillPlan,
 };
 pub use ui::{
     CancelPrompter, Prompter, SelectAllPrompter, SelectFirstNPrompter, SelectItem,
@@ -884,7 +884,22 @@ impl App {
                 self.remove_skill_files(name)?;
                 Ok("removed")
             }
+            DriftAction::Migrate(ref action) => {
+                self.ensure_skills_dir_clean()?;
+                self.apply_migrate_action(name, action)?;
+                Ok("migrated")
+            }
         }
+    }
+
+    /// One skill's migrate plan row (same signals as `skillz migrate --dry-run`).
+    pub fn migrate_plan_row(
+        &self,
+        name: &str,
+        opts: &MigrateOptions,
+    ) -> Result<Option<MigrateSkillPlan>> {
+        let plan = self.migrate_plan(opts)?;
+        Ok(plan.rows.into_iter().find(|r| r.name == name))
     }
 
     /// Suggest a bound Catalog Entry for an unlocked Installation by name.
@@ -4271,6 +4286,29 @@ mod tests {
             .project_init(&["missing".into()], None)
             .unwrap_err();
         assert!(err.to_string().contains("not in the local registry"));
+    }
+
+    #[test]
+    fn drift_apply_migrate_clears_unlocked() {
+        let fx = Fixture::new();
+        fx.app()
+            .library_init(&fx.libs_dir.join("personal"), "personal", false)
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("via-drift", &[]).unwrap();
+        assert_eq!(
+            fx.app().detect_drift().unwrap()[0].reason,
+            DriftReason::Unlocked
+        );
+        fx.app()
+            .apply_drift_action(
+                "via-drift",
+                DriftAction::Migrate(MigrateAction::SetLocalAuthored),
+            )
+            .unwrap();
+        assert!(fx.app().detect_drift().unwrap().is_empty());
     }
 
     #[test]

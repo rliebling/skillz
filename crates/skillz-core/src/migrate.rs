@@ -124,6 +124,23 @@ impl MigrateAction {
     }
 }
 
+/// Actions offered in drift `-i` migrate submenu (recommended + alternatives, deduped).
+pub fn menu_choices(row: &MigrateSkillPlan) -> Vec<MigrateAction> {
+    let mut choices = Vec::new();
+    if row.recommended.is_determinate() {
+        choices.push(row.recommended.clone());
+    }
+    for alt in &row.alternatives {
+        if !choices.iter().any(|c| c == alt) {
+            choices.push(alt.clone());
+        }
+    }
+    if choices.is_empty() {
+        choices.clone_from(&row.alternatives);
+    }
+    choices
+}
+
 impl MigrateSituationClass {
     pub fn as_str(self) -> &'static str {
         match self {

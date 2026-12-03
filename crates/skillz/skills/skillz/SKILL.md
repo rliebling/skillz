@@ -70,7 +70,7 @@ skillz update NAME
 skillz remove NAME
 skillz drift
 skillz drift --check          # exit 2 on hard Drift only (pending ≠ 2)
-skillz drift -i               # TTY only; actions: publish / add --attach / update / remove
+skillz drift -i               # TTY only; publish / attach / update / remove; m = migrate submenu (unlocked)
 skillz migrate --dry-run [--json]
 skillz hooks show
 skillz hooks install

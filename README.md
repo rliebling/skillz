@@ -198,7 +198,7 @@ skillz hooks install
 
 Default `drift` / `drift -i` stay on the **current scope** (this Managed Project, or `~/.agents/skills` with `--user`). Use `-g/--global` to scan every registered Managed Project plus user-global.
 
-In `drift -i`, scroll the list (`j`/`k`), change the planned action (`←`/`→`), confirm removes in the modal, then **Enter** to apply. Press **`?`** in any interactive UI for keybindings. Remove drops the Project Installation + Lock only; the Library entry stays. Confirming Remove warns (soft) when a retained Installation appears to depend on the skill being dropped.
+In `drift -i`, scroll the list (`j`/`k`), change the planned action (`←`/`→`), confirm removes in the modal, then **Enter** to apply. On **unlocked** skills, **`m`** opens the same migrate choices as `migrate -i` (Local authored, attach, publish, …). Press **`?`** in any interactive UI for keybindings. Remove drops the Project Installation + Lock only; the Library entry stays. Confirming Remove warns (soft) when a retained Installation appears to depend on the skill being dropped.
 
 - **git-only:** pre-commit runs `skillz drift --check --project …` on the Managed Project.
 - **jj** (including colocated): repo-local alias `jj push-with-checks` only (drift check, then `jj git push`). No git pre-commit — `jj commit` would not run it. Ordinary `jj git push` stays unwrapped.

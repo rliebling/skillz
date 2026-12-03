@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::migrate::MigrateAction as MigratePlanAction;
 use crate::{Result, SkillzError};
 
 /// True if `path` resolves to a directory (follows symlinks).
@@ -154,7 +155,7 @@ impl DriftReason {
 }
 
 /// Planned / applied action for an interactive Drift review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftAction {
     Skip,
     /// Project → Library (`publish`).
@@ -164,36 +165,41 @@ pub enum DriftAction {
     /// Library → Project refresh (`update`).
     Update,
     Remove,
+    /// Apply a migrate-plan action (`m` submenu in drift `-i`).
+    Migrate(MigratePlanAction),
 }
 
 impl DriftAction {
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            DriftAction::Skip => "skip",
-            DriftAction::Publish => "publish",
-            DriftAction::Attach => "add --attach",
-            DriftAction::Update => "update",
-            DriftAction::Remove => "remove",
+            DriftAction::Skip => "skip".into(),
+            DriftAction::Publish => "publish".into(),
+            DriftAction::Attach => "add --attach".into(),
+            DriftAction::Update => "update".into(),
+            DriftAction::Remove => "remove".into(),
+            DriftAction::Migrate(action) => format!("migrate: {}", action.label()),
         }
     }
 
-    pub fn next(self) -> Self {
+    pub fn next(&self) -> Self {
         match self {
             DriftAction::Skip => DriftAction::Publish,
             DriftAction::Publish => DriftAction::Attach,
             DriftAction::Attach => DriftAction::Update,
             DriftAction::Update => DriftAction::Remove,
             DriftAction::Remove => DriftAction::Skip,
+            DriftAction::Migrate(_) => DriftAction::Publish,
         }
     }
 
-    pub fn prev(self) -> Self {
+    pub fn prev(&self) -> Self {
         match self {
             DriftAction::Skip => DriftAction::Remove,
             DriftAction::Publish => DriftAction::Skip,
             DriftAction::Attach => DriftAction::Publish,
             DriftAction::Update => DriftAction::Attach,
             DriftAction::Remove => DriftAction::Update,
+            DriftAction::Migrate(_) => DriftAction::Remove,
         }
     }
 }

@@ -14,8 +14,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Terminal;
 use skillz_core::{
-    App, DriftAction, DriftItem, DriftReason, Prompter, Result, SelectItem, SkillzError,
+    menu_choices, App, DriftAction, DriftItem, DriftReason, MigrateOptions, Prompter, Result,
+    SelectItem, SkillzError,
 };
+use skillz_core::MigrateAction as MigratePlanAction;
 
 const DRIFT_HELP: &[&str] = &[
     "Navigate",
@@ -29,6 +31,7 @@ const DRIFT_HELP: &[&str] = &[
     "  a                 add --attach (link to Catalog)",
     "  u                 update (Library main → Project)",
     "  r                 mark remove (dep options if others depend on it)",
+    "  m                 migrate submenu (unlocked skills; same choices as migrate -i)",
     "  d                 drift diff report for selected skill",
     "",
     "Apply / quit",
@@ -36,6 +39,7 @@ const DRIFT_HELP: &[&str] = &[
     "  q / Esc           quit without further applies",
     "",
     "Unlocked rows show a Catalog suggestion: library (owned|upstream, exact|differs).",
+    "Use m on unlocked skills to pick a migrate action (Local authored, attach, publish, …).",
     "publish / add --attach / update / remove match the everyday CLI verbs.",
     "Remove keeps the Library Catalog Entry; only Project files + Lock go away.",
     "",
@@ -125,9 +129,16 @@ enum Modal {
         /// name -> forward deps that will remain installed
         forward_notes: Vec<(String, Vec<String>)>,
     },
-  DriftDiff {
+    DriftDiff {
         title: String,
         body: String,
+    },
+    /// Full migrate choice list for one unlocked skill (`m`).
+    MigrateChoose {
+        row_index: usize,
+        matrix: String,
+        choices: Vec<MigratePlanAction>,
+        selected: usize,
     },
 }
 
@@ -201,9 +212,9 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                     .map(|row| {
                         let action_label = row
                             .outcome
-                            .as_deref()
+                            .clone()
                             .unwrap_or_else(|| row.action.label());
-                        let action_style = match (&row.outcome, row.action) {
+                        let action_style = match (&row.outcome, &row.action) {
                             (Some(o), _) if o.starts_with("error") => {
                                 Style::default().fg(Color::Red)
                             }
@@ -213,7 +224,8 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                                 _,
                                 DriftAction::Publish
                                 | DriftAction::Attach
-                                | DriftAction::Update,
+                                | DriftAction::Update
+                                | DriftAction::Migrate(_),
                             ) => {
                                 Style::default().fg(Color::Cyan)
                             }
@@ -290,6 +302,31 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                         body,
                         false,
                     );
+                } else if let Some(Modal::MigrateChoose {
+                    row_index,
+                    matrix,
+                    choices,
+                    selected,
+                }) = &modal
+                {
+                    let name = &rows[*row_index].item.name;
+                    let title = format!("Migrate `{name}` [{matrix}]");
+                    let mut lines = Vec::new();
+                    for (i, action) in choices.iter().enumerate() {
+                        let prefix = if i == *selected { "› " } else { "  " };
+                        lines.push(format!("{prefix}{}", action.label()));
+                    }
+                    lines.push(String::new());
+                    lines.push("j/k move · Enter choose · Esc cancel".into());
+                    draw_text_modal(
+                        frame,
+                        area,
+                        " migrate ",
+                        Color::Green,
+                        &title,
+                        &lines.join("\n"),
+                        false,
+                    );
                 } else if let Some(Modal::ConfirmApplyRemoves {
                     names,
                     reverse_notes,
@@ -340,6 +377,36 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                 match key.code {
                     KeyCode::Char('?') => show_help = true,
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                        modal = None;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if let Some(Modal::MigrateChoose {
+                row_index,
+                choices,
+                selected,
+                ..
+            }) = &mut modal
+            {
+                match key.code {
+                    KeyCode::Char('?') => show_help = true,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = (*selected + 1).min(choices.len().saturating_sub(1));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        let action = choices[*selected].clone();
+                        rows[*row_index].action = DriftAction::Migrate(action);
+                        rows[*row_index].outcome = None;
+                        status_line = default_status_line(&rows);
+                        modal = None;
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
                         modal = None;
                     }
                     _ => {}
@@ -480,6 +547,39 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                         queue_remove(app, &mut rows, i, &mut modal, &mut status_line)?;
                     }
                 }
+                KeyCode::Char('m') => {
+                    if let Some(i) = state.selected() {
+                        if rows[i].item.reason != DriftReason::Unlocked {
+                            status_line =
+                                "migrate submenu applies to unlocked skills only — ? help".into();
+                            continue;
+                        }
+                        let name = rows[i].item.name.clone();
+                        match app.migrate_plan_row(&name, &MigrateOptions::default()) {
+                            Ok(Some(plan_row)) => {
+                                let choices = menu_choices(&plan_row);
+                                if choices.is_empty() {
+                                    status_line =
+                                        format!("no migrate actions for `{name}` — ? help");
+                                } else {
+                                    modal = Some(Modal::MigrateChoose {
+                                        row_index: i,
+                                        matrix: plan_row.matrix.to_string(),
+                                        choices,
+                                        selected: 0,
+                                    });
+                                }
+                            }
+                            Ok(None) => {
+                                status_line =
+                                    format!("`{name}` not in migrate plan — ? help");
+                            }
+                            Err(e) => {
+                                status_line = format!("migrate plan error: {e}");
+                            }
+                        }
+                    }
+                }
                 KeyCode::Char('d') => {
                     if let Some(i) = state.selected() {
                         let name = rows[i].item.name.clone();
@@ -565,7 +665,7 @@ fn default_status_line(rows: &[DriftRow]) -> String {
         .map(|r| r.item.name.as_str())
         .collect();
     if removes.is_empty() {
-        "j/k move · ←/→ action · r remove · enter apply · ? help · q quit".into()
+        "j/k move · ←/→ action · m migrate · r remove · enter apply · ? help · q quit".into()
     } else if removes.len() == 1 {
         format!(
             "queued remove: {} — enter to apply · ? help · q quit",
@@ -662,7 +762,7 @@ fn apply_pending_actions(app: &App, rows: &mut [DriftRow]) -> (usize, usize) {
         if row.outcome.is_some() {
             continue;
         }
-        match app.apply_drift_action(&row.item.name, row.action) {
+        match app.apply_drift_action(&row.item.name, row.action.clone()) {
             Ok(msg) => {
                 row.outcome = Some(msg.to_string());
                 applied += 1;
