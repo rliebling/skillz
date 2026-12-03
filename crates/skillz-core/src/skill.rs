@@ -91,6 +91,8 @@ pub enum DriftReason {
     },
     /// Installation still matches the Lock while Library main has a newer Catalog revision.
     StaleLock { library: String },
+    /// Tool-Provided: Installation matches the Lock but PATH probes a different tool version.
+    ToolCurrency { locked: String, probed: String },
 }
 
 /// Suggested Catalog Entry for an unlocked Installation.
@@ -135,6 +137,7 @@ impl DriftReason {
             DriftReason::PendingReview { .. } => "pending review",
             DriftReason::SquashFallout { .. } => "squash fallout",
             DriftReason::StaleLock { .. } => "stale lock",
+            DriftReason::ToolCurrency { .. } => "tool currency",
         }
     }
 
@@ -145,6 +148,7 @@ impl DriftReason {
             DriftReason::PendingReview { .. }
                 | DriftReason::SquashFallout { .. }
                 | DriftReason::StaleLock { .. }
+                | DriftReason::ToolCurrency { .. }
         )
     }
 }

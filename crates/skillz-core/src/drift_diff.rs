@@ -11,7 +11,7 @@ use crate::library::{LibraryMeta, SKILLS_DIR};
 use crate::skill::{
     self, CatalogSuggestion, DriftItem, DriftReason, EntryKind, InstallationLock,
 };
-use crate::source::GithubSource;
+use crate::source::{CmdSource, GithubSource};
 use crate::tree_diff::{self, DiffStat};
 use crate::vcs_ops;
 use crate::{App, Result, SkillzError};
@@ -23,6 +23,8 @@ pub struct DriftDiffVersions {
     pub installed_hash: Option<String>,
     pub catalog_main_rev: Option<String>,
     pub catalog_main_matches_lock: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probed_tool_rev: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -84,6 +86,9 @@ impl DriftDiffReport {
                 "  Catalog tree matches Lock hash: {}\n",
                 if m { "yes" } else { "no" }
             ));
+        }
+        if let Some(r) = &self.versions.probed_tool_rev {
+            out.push_str(&format!("  Probed tool: {r}\n"));
         }
         out.push_str("Dates:\n");
         push_date_line(&mut out, "  lock rev commit", &self.dates.lock_rev_commit);
@@ -249,6 +254,19 @@ impl App {
                     _ => Ok(stub_soft_report(&item.name, &reason, install)),
                 }
             }
+            DriftReason::ToolCurrency { locked, probed } => {
+                let rec = install.ok_or_else(|| {
+                    SkillzError::Message(format!("no Lock for `{}`", item.name))
+                })?;
+                self.examine_upstream_cmd_provided(
+                    &item.name,
+                    &install_path,
+                    rec,
+                    &reason,
+                    full_patch,
+                    Some((locked.as_str(), probed.as_str())),
+                )
+            }
         }
     }
 
@@ -396,6 +414,7 @@ impl App {
             installed_hash: installed_hash.clone(),
             catalog_main_rev: None,
             catalog_main_matches_lock: None,
+            probed_tool_rev: None,
         };
         if let Some(CatalogSuggestion {
             library,
@@ -626,6 +645,16 @@ impl App {
         let source = rec.source.as_deref().ok_or_else(|| {
             SkillzError::Message(format!("upstream Lock for `{name}` is missing source"))
         })?;
+        if source.starts_with("cmd:") {
+            return self.examine_upstream_cmd_provided(
+                name,
+                install_path,
+                rec,
+                reason,
+                full_patch,
+                None,
+            );
+        }
         if !source.starts_with("github:") {
             return Ok(unsupported_kind_report(name, reason, EntryKind::Upstream));
         }
@@ -657,6 +686,105 @@ impl App {
             }],
         })
     }
+
+    fn examine_upstream_cmd_provided(
+        &self,
+        name: &str,
+        install_path: &Path,
+        rec: &InstallationLock,
+        reason: &str,
+        full_patch: bool,
+        tool_versions: Option<(&str, &str)>,
+    ) -> Result<DriftDiffReport> {
+        let catalog = self.cmd_catalog_template(name, rec)?;
+        let locked = match tool_versions {
+            Some((l, _)) => l.to_string(),
+            None => rec.rev.clone().or_else(|| {
+                rec.source
+                    .as_deref()
+                    .and_then(|s| CmdSource::parse(s).ok())
+                    .and_then(|p| p.rev)
+            }).unwrap_or_default(),
+        };
+        let probed = match tool_versions {
+            Some((_, p)) => p.to_string(),
+            None => catalog.probe_version().unwrap_or_else(|_| locked.clone()),
+        };
+        let installed_hash = skill::content_hash(install_path).ok();
+        let (versions, dates) =
+            upstream_cmd_meta(self, name, rec, installed_hash, &locked, &probed)?;
+        let baseline = materialize_cmd_catalog(&catalog, name)?;
+        let label = format!(
+            "installation vs what the tool would write now (Lock tool `{locked}`, PATH `{probed}`)"
+        );
+        let (body, stat) = tree_diff::diff_skill_trees(
+            baseline.path(),
+            install_path,
+            &format!("tool@{probed}"),
+            "installation",
+            full_patch,
+        )?;
+        let note = if reason == "tool currency" {
+            Some(format!(
+                "Tool currency: Installation still matches the Lock; PATH tool is `{probed}` (Lock observed `{locked}`)."
+            ))
+        } else {
+            None
+        };
+        Ok(DriftDiffReport {
+            name: name.to_string(),
+            reason: reason.to_string(),
+            entry_kind: Some("upstream".into()),
+            note,
+            versions,
+            dates,
+            sections: vec![DriftDiffSection {
+                label,
+                body,
+                stat: Some(stat),
+            }],
+        })
+    }
+}
+
+fn materialize_cmd_catalog(catalog: &CmdSource, name: &str) -> Result<TempDir> {
+    let temp = tempfile::tempdir().map_err(|e| {
+        SkillzError::Message(format!("tempdir for cmd install preview: {e}"))
+    })?;
+    catalog.run_install(temp.path(), name)?;
+    Ok(temp)
+}
+
+fn upstream_cmd_meta(
+    app: &App,
+    name: &str,
+    rec: &InstallationLock,
+    installed_hash: Option<String>,
+    locked_tool: &str,
+    probed_tool: &str,
+) -> Result<(DriftDiffVersions, DriftDiffDates)> {
+    let config = app.load_scope_config()?;
+    let install_path = skill::skill_dir(&app.scope_skills_root(&config), name);
+    let touched = if install_path.is_dir() {
+        skill::newest_mtime_rfc3339(&install_path)
+    } else {
+        None
+    };
+    let versions = DriftDiffVersions {
+        lock_hash: Some(rec.content_hash.clone()),
+        lock_rev: Some(locked_tool.to_string()),
+        installed_hash,
+        catalog_main_rev: None,
+        catalog_main_matches_lock: None,
+        probed_tool_rev: Some(probed_tool.to_string()),
+    };
+    let dates = DriftDiffDates {
+        lock_rev_commit: None,
+        library_main_commit: None,
+        installation_last_touched: touched,
+        locked_at: rec.locked_at.clone(),
+    };
+    Ok((versions, dates))
 }
 
 enum Baseline {
@@ -761,6 +889,7 @@ fn owned_meta(
         installed_hash,
         catalog_main_rev,
         catalog_main_matches_lock,
+        probed_tool_rev: None,
     };
     let dates = DriftDiffDates {
         lock_rev_commit,
@@ -850,6 +979,7 @@ fn upstream_github_meta(
         installed_hash,
         catalog_main_rev: catalog_rev,
         catalog_main_matches_lock: Some(pins_match),
+        probed_tool_rev: None,
     };
     let dates = DriftDiffDates {
         lock_rev_commit,
@@ -905,8 +1035,7 @@ fn unsupported_kind_report(name: &str, reason: &str, kind: EntryKind) -> DriftDi
         entry_kind: Some(kind_s.into()),
         note: Some(match kind {
             EntryKind::Upstream => {
-                "Tool-Provided upstream drift diff is planned in z-y2j.6 (expected github:… Lock source)"
-                    .into()
+                "upstream drift diff is not available for this Lock source shape".into()
             }
             EntryKind::Local => "Local membership has no content-hash baseline".into(),
             EntryKind::Owned => unreachable!(),
@@ -917,6 +1046,7 @@ fn unsupported_kind_report(name: &str, reason: &str, kind: EntryKind) -> DriftDi
             installed_hash: None,
             catalog_main_rev: None,
             catalog_main_matches_lock: None,
+            probed_tool_rev: None,
         },
         dates: DriftDiffDates {
             lock_rev_commit: None,
@@ -1013,6 +1143,7 @@ fn stub_soft_report(
             installed_hash: None,
             catalog_main_rev: None,
             catalog_main_matches_lock: None,
+            probed_tool_rev: None,
         },
         dates: DriftDiffDates {
             lock_rev_commit: None,

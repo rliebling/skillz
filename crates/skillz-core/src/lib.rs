@@ -1559,6 +1559,7 @@ impl App {
         let mut items = Self::drift_items_for(&root, &lock)?;
         self.append_branch_lock_status(&lock, &mut items)?;
         self.append_stale_lock_status(&lock, &root, &mut items)?;
+        self.append_tool_currency_status(&lock, &root, &mut items)?;
         self.attach_unlocked_suggestions(&mut items)?;
         Ok(items)
     }
@@ -1579,6 +1580,7 @@ impl App {
         // Branch-lock pending checks need registry paths from this App.
         self.append_branch_lock_status(&lock, &mut items)?;
         self.append_stale_lock_status(&lock, &root, &mut items)?;
+        self.append_tool_currency_status(&lock, &root, &mut items)?;
         if self.paths.cwd == project_root {
             self.attach_unlocked_suggestions(&mut items)?;
         }
@@ -1752,6 +1754,108 @@ impl App {
                 library: rec.library.clone(),
             }))
         }
+    }
+
+    fn append_tool_currency_status(
+        &self,
+        lock: &ProjectLock,
+        skills_root: &Path,
+        items: &mut Vec<DriftItem>,
+    ) -> Result<()> {
+        let hard: std::collections::HashSet<String> = items
+            .iter()
+            .filter(|i| i.reason.fails_check())
+            .map(|i| i.name.clone())
+            .collect();
+        let listed: std::collections::HashSet<String> =
+            items.iter().map(|i| i.name.clone()).collect();
+        for (name, rec) in &lock.installations {
+            if hard.contains(name) || listed.contains(name) {
+                continue;
+            }
+            if let Some(reason) = self.classify_tool_currency(name, rec, skills_root)? {
+                items.push(DriftItem {
+                    name: name.clone(),
+                    reason,
+                    suggestion: None,
+                });
+            }
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(())
+    }
+
+    fn classify_tool_currency(
+        &self,
+        name: &str,
+        rec: &InstallationLock,
+        skills_root: &Path,
+    ) -> Result<Option<DriftReason>> {
+        if rec.entry_kind != EntryKind::Upstream {
+            return Ok(None);
+        }
+        let lock_source = match rec.source.as_deref() {
+            Some(s) if s.starts_with("cmd:") => s,
+            _ => return Ok(None),
+        };
+        let install_path = skill::skill_dir(skills_root, name);
+        if !install_path.is_dir() {
+            return Ok(None);
+        }
+        let installed = skill::content_hash(&install_path)?;
+        if installed != rec.content_hash {
+            return Ok(None);
+        }
+        let locked = match rec.rev.as_deref() {
+            Some(r) if !r.is_empty() => r.to_string(),
+            _ => match source::CmdSource::parse(lock_source)?.rev {
+                Some(r) => r,
+                None => return Ok(None),
+            },
+        };
+        let catalog_cmd = self.cmd_catalog_template(name, rec)?;
+        let probed = match catalog_cmd.probe_version() {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
+        if probed == locked {
+            return Ok(None);
+        }
+        Ok(Some(DriftReason::ToolCurrency {
+            locked,
+            probed,
+        }))
+    }
+
+    pub(crate) fn cmd_catalog_template(
+        &self,
+        name: &str,
+        rec: &InstallationLock,
+    ) -> Result<source::CmdSource> {
+        let registry = self.load_registry()?;
+        let record = registry.libraries.get(&rec.library).ok_or_else(|| {
+            SkillzError::Message(format!(
+                "library `{}` is not registered",
+                rec.library
+            ))
+        })?;
+        let meta = crate::library::LibraryMeta::load(&record.path)?;
+        let entry = meta
+            .upstream
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| {
+                SkillzError::Message(format!(
+                    "no Catalog upstream entry for `{name}` in library `{}`",
+                    rec.library
+                ))
+            })?;
+        if !entry.source.starts_with("cmd:") {
+            return Err(SkillzError::Message(format!(
+                "Catalog entry for `{name}` is not Tool-Provided cmd:"
+            )));
+        }
+        source::CmdSource::parse(&entry.source)
     }
 
     fn attach_unlocked_suggestions(&self, items: &mut [DriftItem]) -> Result<()> {
@@ -5780,6 +5884,120 @@ exit 1
         assert!(other
             .join(".agents/skills/fake-skill/SKILL.md")
             .is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_tool_currency_soft_drift_diff_and_hash_stays_hard() {
+        let fx = Fixture::new();
+        let root = fx.libs_dir.parent().unwrap().to_path_buf();
+        let tool = root.join("fake-tool");
+        write_fake_tool_version(&tool, "9.9.9");
+        let tool_s = tool.display().to_string();
+
+        fx.app()
+            .library_init(&fx.libs_dir.join("personal"), "personal", false)
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+
+        let skill_dir = fx.project_dir.join(".agents/skills/fake-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: fake-skill\ndescription: seed\n---\n# seed\n",
+        )
+        .unwrap();
+
+        let source = format!("cmd:{tool_s} skill install --dir {{dir}}");
+        let lock = fx
+            .app()
+            .libcommit_upstream("fake-skill", "personal", Some(&source), &[])
+            .unwrap();
+        assert_eq!(lock.rev.as_deref(), Some("9.9.9"));
+        assert!(skill_dir.join("SKILL.md").is_file());
+
+        write_fake_tool_version(&tool, "10.0.0");
+
+        let drift = fx.app().detect_drift().unwrap();
+        let row = drift
+            .iter()
+            .find(|d| d.name == "fake-skill")
+            .expect("tool currency row");
+        assert!(
+            matches!(
+                &row.reason,
+                DriftReason::ToolCurrency {
+                    locked,
+                    probed
+                } if locked == "9.9.9" && probed == "10.0.0"
+            ),
+            "{drift:?}"
+        );
+        assert!(!row.reason.fails_check());
+        assert!(
+            !drift.iter().any(|d| d.reason.fails_check()),
+            "tool currency must not fail --check: {drift:?}"
+        );
+
+        let meta = LibraryMeta::load(&fx.libs_dir.join("personal")).unwrap();
+        let cache = fx.app().paths.config_dir.join("cache");
+        let currency =
+            catalog_currency::catalog_currency_rows(&cache, &meta.upstream).unwrap();
+        assert!(
+            currency.is_empty(),
+            "Tool-Provided must not appear in library catalog currency: {currency:?}"
+        );
+
+        let skill_path = skill_dir.join("SKILL.md");
+        let before = fs::read_to_string(&skill_path).unwrap();
+        let reports = fx
+            .app()
+            .drift_diff_reports(&["fake-skill".into()], true)
+            .unwrap();
+        let text = reports[0].render_text();
+        assert!(text.contains("tool currency"));
+        assert!(text.contains("9.9.9"));
+        assert!(text.contains("10.0.0"));
+        assert!(text.contains("what the tool would write now"));
+        assert_eq!(
+            fs::read_to_string(&skill_path).unwrap(),
+            before,
+            "drift diff must not modify Installation"
+        );
+
+        fs::write(
+            &skill_path,
+            format!("{}\n# local edit\n", before.trim_end()),
+        )
+        .unwrap();
+        let drift = fx.app().detect_drift().unwrap();
+        assert!(
+            drift.iter().any(|d| {
+                d.name == "fake-skill" && matches!(d.reason, DriftReason::HashMismatch { .. })
+            }),
+            "edited Installation must be hash Drift: {drift:?}"
+        );
+        assert!(
+            !drift.iter().any(|d| {
+                d.name == "fake-skill" && matches!(d.reason, DriftReason::ToolCurrency { .. })
+            }),
+            "hash mismatch must not also be tool currency: {drift:?}"
+        );
+
+        let hash_diff = fx
+            .app()
+            .drift_diff_reports(&["fake-skill".into()], true)
+            .unwrap();
+        assert!(
+            hash_diff[0]
+                .sections
+                .iter()
+                .any(|s| s.label.contains("what the tool would write now")),
+            "{}",
+            hash_diff[0].render_text()
+        );
     }
 
     #[test]

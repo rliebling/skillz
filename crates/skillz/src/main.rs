@@ -1257,6 +1257,9 @@ fn run() -> skillz_core::Result<()> {
                             DriftReason::StaleLock { library } => format!(
                                 "stale lock (Library `{library}` main has moved; run `update`)"
                             ),
+                            DriftReason::ToolCurrency { locked, probed } => format!(
+                                "tool currency (Lock tool `{locked}`, PATH has `{probed}`)"
+                            ),
                         };
                         println!("  {:<width$}  {reason}", item.name, width = name_width);
                     }
