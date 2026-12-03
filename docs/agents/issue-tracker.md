@@ -1,8 +1,12 @@
 # Issue Tracker
 
-This repo tracks work with **Beads** via the `br` CLI (agent-first issue tracker). Issue IDs use the prefix `z` (e.g. `z-1`).
+This repo tracks work with **Beads** via the `br` CLI (agent-first issue tracker). Issue IDs use the prefix `z`. A typical id is `z-3fe`. Children created with `--parent` are `z-3fe.1`, `z-3fe.2`, and so on. Commit subjects cite these ids, so they stay short.
 
-Workspace data lives under `.beads/` (SQLite + `issues.jsonl`). Use `br where` to confirm the active workspace before mutating issue state. Use `br help` for command details.
+Do **not** pass `--slug` to `br create`. A slug is embedded in the id (`z-some-words-abc`) and then in every child id.
+
+Workspace data lives under `.beads/` (SQLite + `issues.jsonl`). Use `br where` to confirm the active workspace before mutating issue state.
+
+Command reference: `br robot-docs guide`, or `br <command> -h` for one command. Do not run `br <command> --help`. The long help repeats every global flag, and its `--slug` example is how slug ids get created.
 
 Do **not** run `br setup` in this repo unless a human explicitly asks.
 
@@ -11,6 +15,16 @@ Do **not** run `br setup` in this repo unless a human explicitly asks.
 Use `br ready` to find work that is open, unblocked, and not deferred.
 
 Do not use `br list` to browse for the next task. If `br ready` returns nothing, check `br blocked` for stalled upstream work.
+
+`br ready` does not look at triage labels. An open spec with no blockers stays in the ready list until its status is `in_progress`.
+
+## Reading an issue
+
+`br show <id>` once, for the leaf you are about to work. After `br create`, the printed id is enough. Do not show an issue whose body you just wrote.
+
+`br show` prints the description and, separately, an acceptance-criteria field. Put the checklist in the description. Do not also pass `--acceptance`, or the checklist is printed twice.
+
+`br dep tree` lists what an issue waits on. Children of a spec are `br dep tree -d up <id>`.
 
 ## Starting work
 
@@ -39,6 +53,8 @@ Claim hygiene (agents):
 br create -t task -p P2 "Title" -d "Description"
 ```
 
+No `--slug`.
+
 For related work, create an epic first and attach children with `--parent`:
 
 ```bash
@@ -46,15 +62,27 @@ br create -t epic "Umbrella title"
 br create -t task --parent <epic-id> "Child task"
 ```
 
-## Publishing a spec
+That child id is `<epic-id>.1`.
 
-When a skill says "publish to the issue tracker", create a Beads issue whose description is the full spec body:
+When a spec has children, leave the spec body unchanged and take it out of the ready list:
 
 ```bash
-br create -t feature -p P1 --title "Spec: <name>" -l ready-for-agent -d "$(cat path/to/spec.md)"
+br update <spec-id> -s in_progress
 ```
 
-Prefer putting the entire spec in the issue description (not a separate `.scratch/` file). Apply the `ready-for-agent` label at create time (or via `br update <id> --add-label ready-for-agent`).
+## When a skill says "publish to the issue tracker"
+
+Create a Beads issue. Put the entire spec in the description (not a separate `.scratch/` file):
+
+```bash
+br create -t feature -p P1 --title "Spec: <name>" -l ready-for-agent --description-file path/to/spec.md
+```
+
+No `--slug`. Apply `ready-for-agent` at create time when the skill asks for that label (or via `br update <id> --add-label ready-for-agent`). A spec that is only waiting for review uses `needs-triage` instead, and is set `in_progress` once its children exist.
+
+## When a skill says "fetch the relevant ticket"
+
+Run `br show <id>` for that bead. For a spec's children, use `br dep tree -d up <id>` rather than showing every child body.
 
 ## Dependencies
 
@@ -62,7 +90,7 @@ Prefer putting the entire spec in the issue description (not a separate `.scratc
 br dep add <issue> <depends-on>
 ```
 
-Use `br dep list <id>` to inspect blockers and `br dep tree <epic-id>` for epic structure.
+`<issue>` is the one that waits. `<depends-on>` is the blocker. Use `br dep list <id>` to inspect blockers.
 
 ## Updating and closing
 
@@ -83,7 +111,7 @@ Apply triage labels with `br update <id> --add-label <label>` or `br create ... 
 When a commit implements a bead, end the subject with that bead’s id:
 
 ```text
-Add Library Binding config (z-12)
+Add Library Binding config (z-3fe.1)
 ```
 
 Rules:

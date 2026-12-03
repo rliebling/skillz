@@ -33,6 +33,10 @@ content_hash = "sha256:cac10752820e34609ae4a21e393e9aa05e5b4c872db5827792cdf3cde
 rev = "3d9185a6ded5229b03fecdeb52f8eb55a30e7d32"
 branch = "skillz/pre-change-protocol"
 
+[installations.setup-beads-tracker]
+library = "local"
+entry_kind = "local"
+
 [installations.setup-matt-pocock-skills]
 library = "personal"
 entry_kind = "owned"
