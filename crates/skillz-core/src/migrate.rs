@@ -124,7 +124,7 @@ impl MigrateAction {
     }
 }
 
-/// Actions offered in drift `-i` migrate submenu (recommended + alternatives, deduped).
+/// Recommended migrate action plus alternatives (deduped by equality).
 pub fn menu_choices(row: &MigrateSkillPlan) -> Vec<MigrateAction> {
     let mut choices = Vec::new();
     if row.recommended.is_determinate() {
@@ -139,6 +139,73 @@ pub fn menu_choices(row: &MigrateSkillPlan) -> Vec<MigrateAction> {
         choices.clone_from(&row.alternatives);
     }
     choices
+}
+
+/// `drift -i` migrate submenu: [`menu_choices`] with redundant Local-authored labels collapsed.
+///
+/// `SetLocalAuthored` and `KeepLocalAuthored` both call `set_local_authored` on apply; when both
+/// appear, keep `SetLocalAuthored` only (clearer for unlocked skills).
+pub fn drift_submenu_choices(row: &MigrateSkillPlan) -> Vec<MigrateAction> {
+    let mut choices = menu_choices(row);
+    let has_set = choices
+        .iter()
+        .any(|a| matches!(a, MigrateAction::SetLocalAuthored));
+    let has_keep = choices
+        .iter()
+        .any(|a| matches!(a, MigrateAction::KeepLocalAuthored));
+    if has_set && has_keep {
+        choices.retain(|a| !matches!(a, MigrateAction::KeepLocalAuthored));
+    }
+    choices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a1_unmanaged_row() -> MigrateSkillPlan {
+        MigrateSkillPlan {
+            name: "demo".into(),
+            matrix: "A1",
+            mgmt: MgmtState::Unmanaged,
+            skillfile_source: None,
+            catalog: CatalogMatch::None,
+            recommended: MigrateAction::NeedsPrompt,
+            situation: MigrateSituationClass::A1NoSignals,
+            alternatives: vec![
+                MigrateAction::SetLocalAuthored,
+                MigrateAction::KeepLocalAuthored,
+            ],
+        }
+    }
+
+    #[test]
+    fn drift_submenu_dedupes_local_authored_pair() {
+        let row = a1_unmanaged_row();
+        let all = menu_choices(&row);
+        assert_eq!(all.len(), 2);
+        let drift = drift_submenu_choices(&row);
+        assert_eq!(drift.len(), 1);
+        assert!(matches!(drift[0], MigrateAction::SetLocalAuthored));
+    }
+
+    #[test]
+    fn drift_submenu_keeps_keep_when_set_absent() {
+        let row = MigrateSkillPlan {
+            alternatives: vec![
+                MigrateAction::AttachIdentical {
+                    library: "personal".into(),
+                },
+                MigrateAction::KeepLocalAuthored,
+            ],
+            ..a1_unmanaged_row()
+        };
+        let drift = drift_submenu_choices(&row);
+        assert_eq!(drift.len(), 2);
+        assert!(drift
+            .iter()
+            .any(|a| matches!(a, MigrateAction::KeepLocalAuthored)));
+    }
 }
 
 impl MigrateSituationClass {

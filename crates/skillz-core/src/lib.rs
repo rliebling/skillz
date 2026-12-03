@@ -28,8 +28,8 @@ pub mod tree_diff;
 
 pub use import::{AdoptAs, ImportPlan, SkillfileEntry};
 pub use migrate::{
-    menu_choices, CatalogMatch, MgmtState, MigrateAction, MigrateOptions, MigratePlan,
-    MigratePromptAnswer, MigrateSituationClass, MigrateSkillPlan,
+    drift_submenu_choices, menu_choices, CatalogMatch, MgmtState, MigrateAction, MigrateOptions,
+    MigratePlan, MigratePromptAnswer, MigrateSituationClass, MigrateSkillPlan,
 };
 pub use ui::{
     CancelPrompter, Prompter, SelectAllPrompter, SelectFirstNPrompter, SelectItem,

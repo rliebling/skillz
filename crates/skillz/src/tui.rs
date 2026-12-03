@@ -14,7 +14,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Terminal;
 use skillz_core::{
-    menu_choices, App, DriftAction, DriftItem, DriftReason, MigrateOptions, Prompter, Result,
+    drift_submenu_choices, App, DriftAction, DriftItem, DriftReason, MigrateOptions, Prompter,
+    Result,
     SelectItem, SkillzError,
 };
 use skillz_core::MigrateAction as MigratePlanAction;
@@ -557,7 +558,7 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                         let name = rows[i].item.name.clone();
                         match app.migrate_plan_row(&name, &MigrateOptions::default()) {
                             Ok(Some(plan_row)) => {
-                                let choices = menu_choices(&plan_row);
+                                let choices = drift_submenu_choices(&plan_row);
                                 if choices.is_empty() {
                                     status_line =
                                         format!("no migrate actions for `{name}` — ? help");
