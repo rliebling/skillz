@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::{Result, SkillzError};
 
@@ -39,6 +41,21 @@ pub struct InstallationLock {
     /// Overlay Fork provenance: original Catalog Entry / source identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_from_entry: Option<String>,
+    /// When add, update, or publish last wrote this Lock (RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_at: Option<String>,
+}
+
+/// RFC3339 timestamp for a fresh Lock write (`add` / `update` / `publish`).
+pub fn lock_write_timestamp() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .expect("RFC3339 format")
+}
+
+/// Set [`InstallationLock::locked_at`] to the current write time.
+pub fn stamp_lock_write_time(install: &mut InstallationLock) {
+    install.locked_at = Some(lock_write_timestamp());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +362,25 @@ mod tests {
         assert!(h1.starts_with("sha256:"));
         fs::write(skill.join("SKILL.md"), "hello!").unwrap();
         assert_ne!(h1, content_hash(&skill).unwrap());
+    }
+
+    #[test]
+    fn installation_lock_loads_without_locked_at() {
+        let text = r#"
+library = "personal"
+entry_kind = "owned"
+content_hash = "sha256:abc"
+"#;
+        let lock: InstallationLock = toml::from_str(text).unwrap();
+        assert_eq!(lock.library, "personal");
+        assert_eq!(lock.entry_kind, EntryKind::Owned);
+        assert!(lock.locked_at.is_none());
+    }
+
+    #[test]
+    fn lock_write_timestamp_is_rfc3339() {
+        let ts = lock_write_timestamp();
+        OffsetDateTime::parse(&ts, &Rfc3339).expect("locked_at must parse as RFC3339");
     }
 
     #[cfg(unix)]

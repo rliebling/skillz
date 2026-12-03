@@ -904,6 +904,7 @@ impl App {
             branch: None,
             overlay_from_library: None,
             overlay_from_entry: None,
+            locked_at: None,
         };
         let mut lock = self.load_scope_lock()?;
         lock.installations.insert(name.to_string(), install.clone());
@@ -953,6 +954,7 @@ impl App {
             branch: None,
             overlay_from_library: None,
             overlay_from_entry: None,
+            locked_at: None,
         };
         let mut lock = self.load_scope_lock()?;
         lock.installations.insert(name.to_string(), install.clone());
@@ -995,7 +997,7 @@ impl App {
                     suggestion.library
                 ))
             })?;
-        let install = InstallationLock {
+        let mut install = InstallationLock {
             library: suggestion.library.clone(),
             entry_kind: suggestion.kind,
             content_hash: hash,
@@ -1004,7 +1006,9 @@ impl App {
             branch: None,
             overlay_from_library: None,
             overlay_from_entry: None,
+            locked_at: None,
         };
+        skill::stamp_lock_write_time(&mut install);
         let mut lock = self.load_scope_lock()?;
         lock.installations.insert(name.to_string(), install.clone());
         self.save_scope_lock(&lock)?;
@@ -2227,7 +2231,7 @@ impl App {
     }
 
     fn write_owned_lock(&self, name: &str, entry: &CatalogEntry) -> Result<InstallationLock> {
-        let install = InstallationLock {
+        let mut install = InstallationLock {
             library: entry.library.clone(),
             entry_kind: EntryKind::Owned,
             content_hash: entry.content_hash.clone(),
@@ -2236,7 +2240,9 @@ impl App {
             branch: None,
             overlay_from_library: None,
             overlay_from_entry: None,
+            locked_at: None,
         };
+        skill::stamp_lock_write_time(&mut install);
         let mut lock = self.load_scope_lock()?;
         lock.installations.insert(name.to_string(), install.clone());
         self.save_scope_lock(&lock)?;
@@ -2284,7 +2290,7 @@ impl App {
         };
 
         let hash = skill::content_hash(&dest)?;
-        let install = InstallationLock {
+        let mut install = InstallationLock {
             library: entry.library.clone(),
             entry_kind: EntryKind::Upstream,
             content_hash: hash.clone(),
@@ -2293,7 +2299,9 @@ impl App {
             branch: None,
             overlay_from_library: None,
             overlay_from_entry: None,
+            locked_at: None,
         };
+        skill::stamp_lock_write_time(&mut install);
         let mut lock = self.load_scope_lock()?;
         lock.installations.insert(name.to_string(), install.clone());
         self.save_scope_lock(&lock)?;
@@ -2640,6 +2648,7 @@ impl App {
                                 branch: dry_branch.clone(),
                                 overlay_from_library: None,
                                 overlay_from_entry: None,
+                                locked_at: None,
                             },
                         }
                     })
@@ -2673,6 +2682,7 @@ impl App {
                         branch: None,
                         overlay_from_library: None,
                         overlay_from_entry: None,
+                        locked_at: None,
                     };
                     let created = matches!(plan, Planned::CreateOwned);
                     results.push((name.clone(), created, EntryKind::Owned, install));
@@ -2705,6 +2715,7 @@ impl App {
                         branch: None,
                         overlay_from_library: None,
                         overlay_from_entry: None,
+                        locked_at: None,
                     };
                     let created = matches!(plan, Planned::CreateUpstream { .. });
                     results.push((name.clone(), created, EntryKind::Upstream, install));
@@ -2746,6 +2757,7 @@ impl App {
                     install.branch = branch_for_lock.clone();
                 }
             }
+            skill::stamp_lock_write_time(&mut install);
             scope_lock
                 .installations
                 .insert(name.clone(), install.clone());
@@ -2923,6 +2935,7 @@ impl App {
             branch: None,
             overlay_from_library: None,
             overlay_from_entry: None,
+            locked_at: None,
         };
         let mut lock = self.load_scope_lock()?;
         lock.installations.insert(name.to_string(), install.clone());
@@ -3004,6 +3017,7 @@ impl App {
             branch: Some(commit.branch),
             overlay_from_library,
             overlay_from_entry,
+            locked_at: None,
         };
         lock.installations.insert(name.to_string(), install.clone());
         self.save_scope_lock(&lock)?;
@@ -3078,7 +3092,7 @@ impl App {
         vcs_ops::checkout_main(&record.path)?;
         let main_rev = vcs_ops::main_rev(&record.path)?;
 
-        let updated = match install.entry_kind {
+        let mut updated = match install.entry_kind {
             EntryKind::Owned => {
                 let owned = record.path.join(crate::library::SKILLS_DIR).join(name);
                 if !owned.is_dir() {
@@ -3100,6 +3114,7 @@ impl App {
                     branch: None,
                     overlay_from_library: install.overlay_from_library,
                     overlay_from_entry: install.overlay_from_entry,
+                    locked_at: None,
                 }
             }
             EntryKind::Upstream => {
@@ -3135,6 +3150,7 @@ impl App {
             }
             EntryKind::Local => unreachable!(),
         };
+        skill::stamp_lock_write_time(&mut updated);
         lock.installations.insert(name.to_string(), updated.clone());
         self.save_scope_lock(&lock)?;
         Ok(updated)
@@ -3243,6 +3259,7 @@ impl App {
             branch: None,
             overlay_from_library: None,
             overlay_from_entry: None,
+            locked_at: None,
         };
         let mut lock = self.load_scope_lock()?;
         lock.installations.insert(name.to_string(), install.clone());
@@ -5431,6 +5448,125 @@ exit 1
             rec.content_hash,
             skill::content_hash(&lib_skill).unwrap()
         );
+    }
+
+    #[test]
+    fn locked_at_on_add_update_publish_and_legacy_lock_loads() {
+        use time::format_description::well_known::Rfc3339;
+        use time::OffsetDateTime;
+
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app().library_init(&lib, "personal", false).unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "skeleton"])
+            .status()
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("demo", &[]).unwrap();
+        fs::write(
+            fx.project_dir.join(".skillz/skillz.lock"),
+            r#"[installations.legacy]
+library = "personal"
+entry_kind = "owned"
+content_hash = "sha256:dead"
+"#,
+        )
+        .unwrap();
+        assert!(
+            fx.app()
+                .load_scope_lock()
+                .unwrap()
+                .installations
+                .get("legacy")
+                .unwrap()
+                .locked_at
+                .is_none()
+        );
+
+        let mut meta = LibraryMeta::load(&lib).unwrap();
+        meta.contribution = Contribution::Direct;
+        meta.save(&lib).unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "library.toml"])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "contribution"])
+            .status()
+            .unwrap();
+        fx.app()
+            .set_local_authored("demo")
+            .unwrap();
+        fx.app()
+            .publish_skills(&["demo".into()], "personal", PublishMode::Auto, None)
+            .unwrap();
+        let publish_ts = fx
+            .app()
+            .load_scope_lock()
+            .unwrap()
+            .installations
+            .get("demo")
+            .unwrap()
+            .locked_at
+            .clone()
+            .expect("publish should set locked_at");
+        OffsetDateTime::parse(&publish_ts, &Rfc3339).unwrap();
+
+        let drift_after_publish = fx.app().detect_drift().unwrap();
+
+        fx.app().update_skill("demo").unwrap();
+        let update_ts = fx
+            .app()
+            .load_scope_lock()
+            .unwrap()
+            .installations
+            .get("demo")
+            .unwrap()
+            .locked_at
+            .clone()
+            .expect("update should refresh locked_at");
+        OffsetDateTime::parse(&update_ts, &Rfc3339).unwrap();
+        assert_eq!(
+            fx.app().detect_drift().unwrap(),
+            drift_after_publish,
+            "drift output unchanged by locked_at"
+        );
+
+        fs::remove_dir_all(fx.project_dir.join(".agents/skills/demo")).unwrap();
+        fx.app().add_skill("demo", Some("personal")).unwrap();
+        let add_ts = fx
+            .app()
+            .load_scope_lock()
+            .unwrap()
+            .installations
+            .get("demo")
+            .unwrap()
+            .locked_at
+            .clone()
+            .expect("add should set locked_at");
+        OffsetDateTime::parse(&add_ts, &Rfc3339).unwrap();
+        assert!(
+            legacy_ts_unchanged(&fx),
+            "existing lock entries are not backfilled"
+        );
+    }
+
+    fn legacy_ts_unchanged(fx: &Fixture) -> bool {
+        fx.app()
+            .load_scope_lock()
+            .unwrap()
+            .installations
+            .get("legacy")
+            .and_then(|r| r.locked_at.as_ref())
+            .is_none()
     }
 
     #[test]
