@@ -749,6 +749,165 @@ fn dirty_tracked_jj(repo: &Path, skills_rel: &str) -> Result<Vec<String>> {
     Ok(dirty)
 }
 
+/// Committer timestamp for `rev`, RFC3339 when the VCS exposes it.
+pub fn commit_date_rfc3339(repo: &Path, rev: &str) -> Result<Option<String>> {
+    match infer_vcs(repo) {
+        Some(Vcs::Git) => {
+            let raw = stdout(repo, &["log", "-1", "--format=%cI", rev])?;
+            if raw.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(raw))
+            }
+        }
+        Some(Vcs::Jj) => {
+            let out = stdout_jj(repo, &["log", "-r", rev, "--no-graph"])?;
+            Ok(parse_jj_committer_timestamp(&out))
+        }
+        None => Ok(None),
+    }
+}
+
+fn parse_jj_committer_timestamp(log_block: &str) -> Option<String> {
+    for line in log_block.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("Committer:") else {
+            continue;
+        };
+        // `Name <email> (2026-12-03 10:41:54)` → treat as UTC RFC3339-ish.
+        let open = rest.rfind('(')?;
+        let close = rest.rfind(')')?;
+        if close <= open + 1 {
+            return None;
+        }
+        let stamp = &rest[open + 1..close];
+        let parts: Vec<&str> = stamp.split_whitespace().collect();
+        if parts.len() >= 2 {
+            return Some(format!("{}T{}:00Z", parts[0], parts[1]));
+        }
+    }
+    None
+}
+
+/// Repo-relative paths under `prefix` (directory or file) at `rev`.
+pub fn list_paths_at_rev(repo: &Path, rev: &str, prefix: &str) -> Result<Vec<String>> {
+    let prefix = prefix.trim_matches('/');
+    match infer_vcs(repo) {
+        Some(Vcs::Git) => {
+            let mut args = vec!["ls-tree", "-r", "--name-only", rev, "--"];
+            if prefix.is_empty() {
+                args.pop(); // drop "--"
+                args.pop();
+            } else {
+                args.push(prefix);
+            }
+            let out = stdout(repo, &args)?;
+            Ok(out
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|s| s.to_string())
+                .collect())
+        }
+        Some(Vcs::Jj) => {
+            let args = if prefix.is_empty() {
+                vec!["file", "list", "-r", rev]
+            } else {
+                vec!["file", "list", "-r", rev, prefix]
+            };
+            let out = stdout_jj(repo, &args)?;
+            Ok(out
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect())
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// File bytes at `rev:path` (repo-relative).
+pub fn read_blob_at_rev(repo: &Path, rev: &str, rel_path: &str) -> Result<Vec<u8>> {
+    match infer_vcs(repo) {
+        Some(Vcs::Git) => {
+            let spec = format!("{rev}:{rel_path}");
+            let output = Command::new("git")
+                .args(["-C"])
+                .arg(repo)
+                .args(["show", &spec])
+                .output()
+                .map_err(|e| SkillzError::Message(format!("git show failed: {e}")))?;
+            if !output.status.success() {
+                return Err(SkillzError::Message(format!(
+                    "git show `{spec}` failed in {}",
+                    repo.display()
+                )));
+            }
+            Ok(output.stdout)
+        }
+        Some(Vcs::Jj) => {
+            let output = Command::new("jj")
+                .args(["-R"])
+                .arg(repo)
+                .args(["--ignore-working-copy", "file", "show", "-r", rev, "--", rel_path])
+                .output()
+                .map_err(|e| SkillzError::Message(format!("jj file show failed: {e}")))?;
+            if !output.status.success() {
+                return Err(SkillzError::Message(format!(
+                    "jj file show `-r {rev} {rel_path}` failed in {}",
+                    repo.display()
+                )));
+            }
+            Ok(output.stdout)
+        }
+        None => Err(SkillzError::Message(format!(
+            "no VCS at {}",
+            repo.display()
+        ))),
+    }
+}
+
+/// Copy `skill_rel` (e.g. `skills/name`) from `rev` into `dest` without touching the checkout.
+pub fn materialize_tree_at_rev(
+    repo: &Path,
+    rev: &str,
+    skill_rel: &str,
+    dest: &Path,
+) -> Result<()> {
+    let paths: Vec<String> = list_paths_at_rev(repo, rev, skill_rel)?
+        .into_iter()
+        .filter(|p| p.starts_with(skill_rel))
+        .collect();
+    if paths.is_empty() {
+        return Err(SkillzError::Message(format!(
+            "no files at `{skill_rel}` in rev `{rev}`"
+        )));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| {
+        SkillzError::Message(format!("failed to create {}: {e}", dest.display()))
+    })?;
+    for rel in paths {
+        let skill_prefix = format!("{skill_rel}/");
+        let within = rel
+            .strip_prefix(&skill_prefix)
+            .or_else(|| rel.strip_prefix(skill_rel).map(|s| s.trim_start_matches('/')))
+            .unwrap_or("");
+        if within.is_empty() {
+            continue;
+        }
+        let bytes = read_blob_at_rev(repo, rev, &rel)?;
+        let out = dest.join(within);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                SkillzError::Message(format!("failed to create {}: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(&out, bytes).map_err(|e| {
+            SkillzError::Message(format!("failed to write {}: {e}", out.display()))
+        })?;
+    }
+    Ok(())
+}
+
 /// Initialize a bare-minimum git repo with an empty main commit (tests).
 pub fn init_git_repo(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path).ok();

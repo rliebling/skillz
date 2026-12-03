@@ -50,6 +50,25 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum DriftSubcommand {
+    /// Read-only examine: versions, dates, and content diff for Drift rows
+    #[command(after_help = "\
+Examples:
+  skillz drift diff grilling          full diff for one Owned skill
+  skillz drift diff                   diff stat for every drift row
+  skillz drift diff a b --patch       full patch for each name
+")]
+    Diff {
+        /// Skill name(s); omit to examine every row in the drift report
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+        /// Force full unified diffs (default: stat-only when several or zero names)
+        #[arg(long)]
+        patch: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
     /// Show Managed Project bindings and installations
     Status,
@@ -173,6 +192,8 @@ Scope (default matches interactive `-i` — current scope only):
 Hooks already pass `--project` for the repo being gated.
 ")]
     Drift {
+        #[command(subcommand)]
+        subcommand: Option<DriftSubcommand>,
         /// Exit non-zero when Drift is present (for hooks)
         #[arg(long)]
         check: bool,
@@ -1103,12 +1124,36 @@ fn run() -> skillz_core::Result<()> {
             Ok(())
         }
         Some(Commands::Drift {
+            subcommand,
             check,
             project,
             global,
             allow_drift,
             interactive,
         }) => {
+            if let Some(DriftSubcommand::Diff { names, patch }) = subcommand {
+                if global || project.is_some() {
+                    return Err(skillz_core::SkillzError::Message(
+                        "`drift diff` uses the current scope only (omit -g/--project)".into(),
+                    ));
+                }
+                let full_patch = patch || names.len() == 1;
+                let reports = app.drift_diff_reports(&names, full_patch)?;
+                if json {
+                    println!("{}", serde_json::to_string(&reports).unwrap_or_else(|_| "[]".into()));
+                } else if reports.is_empty() {
+                    println!("no drift");
+                } else {
+                    for report in &reports {
+                        let text = report.render_text();
+                        print!("{text}");
+                        if !text.ends_with('\n') {
+                            println!();
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if allow_drift || App::allow_drift_env() {
                 if check {
                     println!("drift check skipped (--allow-drift / SKILLZ_ALLOW_DRIFT)");
@@ -1199,6 +1244,7 @@ fn run() -> skillz_core::Result<()> {
                         println!("  {:<width$}  {reason}", item.name, width = name_width);
                     }
                 }
+                println!("examine: skillz drift diff NAME");
             }
             if check && hard {
                 return Err(skillz_core::SkillzError::Message(

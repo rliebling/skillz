@@ -274,6 +274,27 @@ pub fn content_hash(skill_path: &Path) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Newest file mtime under a skill directory, RFC3339 UTC when available.
+pub fn newest_mtime_rfc3339(skill_path: &Path) -> Option<String> {
+    let files = list_files_recursive(skill_path).ok()?;
+    let mut newest: Option<std::time::SystemTime> = None;
+    for rel in files {
+        let abs = skill_path.join(rel);
+        let meta = fs::metadata(&abs).ok()?;
+        let mtime = meta.modified().ok()?;
+        newest = Some(match newest {
+            Some(n) if mtime > n => mtime,
+            Some(n) => n,
+            None => mtime,
+        });
+    }
+    newest.and_then(|t| {
+        let dur = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let dt = OffsetDateTime::from_unix_timestamp(dur.as_secs() as i64).ok()?;
+        dt.format(&Rfc3339).ok()
+    })
+}
+
 /// Copy a skill tree into a Library Owned Entry path.
 pub fn copy_skill_tree(from: &Path, to: &Path) -> Result<()> {
     if to.exists() {
@@ -305,6 +326,11 @@ pub fn copy_skill_tree(from: &Path, to: &Path) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Relative file paths under a skill tree (stable order).
+pub fn list_files_for_diff(root: &Path) -> Result<Vec<String>> {
+    list_files_recursive(root)
 }
 
 fn list_files_recursive(root: &Path) -> Result<Vec<String>> {

@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub mod catalog;
 pub mod deps;
+pub mod drift_diff;
 pub mod fetch;
 pub mod hooks;
 pub mod import;
@@ -21,6 +22,7 @@ pub mod source;
 pub mod ui;
 pub mod vcs;
 pub mod vcs_ops;
+pub mod tree_diff;
 
 pub use import::{AdoptAs, ImportPlan, SkillfileEntry};
 pub use migrate::{
@@ -92,6 +94,7 @@ pub struct PublishReport {
 }
 pub use project::{Binding, ProjectConfig, ProjectLock, DEFAULT_SKILLS_DIR};
 pub use registry::{LibraryRecord, Registry};
+pub use drift_diff::DriftDiffReport;
 pub use skill::{
     CatalogSuggestion, DriftAction, DriftItem, DriftReason, EntryKind, InstallationLock,
     LOCAL_LIBRARY,
@@ -4904,6 +4907,42 @@ mod tests {
         let body = fs::read_to_string(&hooks[0]).unwrap();
         assert!(body.contains("skillz drift --check"));
         assert!(body.contains("SKILLZ_ALLOW_DRIFT"));
+    }
+
+    #[test]
+    fn drift_diff_owned_hash_mismatch_and_stat_batch() {
+        let fx = Fixture::new();
+        fx.app()
+            .library_init(&fx.libs_dir.join("personal"), "personal", false)
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("grilling", &[]).unwrap();
+        fx.app()
+            .libcommit_authored("grilling", "personal", &[])
+            .unwrap();
+        let skill_path = fx.project_dir.join(".agents/skills/grilling/SKILL.md");
+        fs::write(&skill_path, fs::read_to_string(&skill_path).unwrap() + "\n# edit\n").unwrap();
+        assert_eq!(fx.app().detect_drift().unwrap().len(), 1);
+
+        let full = fx
+            .app()
+            .drift_diff_reports(&["grilling".into()], true)
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        let text = full[0].render_text();
+        assert!(text.contains("hash mismatch"));
+        assert!(text.contains("Lock hash:"));
+        assert!(text.contains("Installed hash:"));
+        assert!(text.contains("--- a/SKILL.md"));
+
+        let stats = fx.app().drift_diff_reports(&[], false).unwrap();
+        assert_eq!(stats.len(), 1);
+        assert!(
+            stats[0].sections[0].body.contains("changed")
+                || stats[0].sections[0].body.contains("difference")
+        );
     }
 
     #[cfg(unix)]

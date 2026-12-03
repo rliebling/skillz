@@ -29,6 +29,7 @@ const DRIFT_HELP: &[&str] = &[
     "  a                 add --attach (link to Catalog)",
     "  u                 update (Library main → Project)",
     "  r                 mark remove (dep options if others depend on it)",
+    "  d                 drift diff report for selected skill",
     "",
     "Apply / quit",
     "  Enter             confirm removals (if any) then apply actions",
@@ -123,6 +124,10 @@ enum Modal {
         reverse_notes: Vec<(String, Vec<String>)>,
         /// name -> forward deps that will remain installed
         forward_notes: Vec<(String, Vec<String>)>,
+    },
+  DriftDiff {
+        title: String,
+        body: String,
     },
 }
 
@@ -275,6 +280,16 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                         &format!("Remove `{name}` — dependency warning"),
                         &body,
                     );
+                } else if let Some(Modal::DriftDiff { title, body }) = &modal {
+                    draw_text_modal(
+                        frame,
+                        area,
+                        " drift diff ",
+                        Color::Cyan,
+                        title,
+                        body,
+                        false,
+                    );
                 } else if let Some(Modal::ConfirmApplyRemoves {
                     names,
                     reverse_notes,
@@ -318,6 +333,17 @@ pub fn run_drift_board(app: &App) -> Result<()> {
             if show_help {
                 // Any key dismisses help (including ?).
                 show_help = false;
+                continue;
+            }
+
+            if let Some(Modal::DriftDiff { .. }) = &modal {
+                match key.code {
+                    KeyCode::Char('?') => show_help = true,
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                        modal = None;
+                    }
+                    _ => {}
+                }
                 continue;
             }
 
@@ -452,6 +478,26 @@ pub fn run_drift_board(app: &App) -> Result<()> {
                 KeyCode::Char('r') => {
                     if let Some(i) = state.selected() {
                         queue_remove(app, &mut rows, i, &mut modal, &mut status_line)?;
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(i) = state.selected() {
+                        let name = rows[i].item.name.clone();
+                        match app.drift_diff_reports(&[name.clone()], true) {
+                            Ok(reports) => {
+                                if let Some(report) = reports.first() {
+                                    modal = Some(Modal::DriftDiff {
+                                        title: format!("drift diff: {name}"),
+                                        body: report.render_text(),
+                                    });
+                                } else {
+                                    status_line = format!("no drift diff for `{name}`");
+                                }
+                            }
+                            Err(e) => {
+                                status_line = format!("drift diff error: {e}");
+                            }
+                        }
                     }
                 }
                 KeyCode::Enter => {
