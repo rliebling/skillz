@@ -43,7 +43,7 @@ branch = "skillz/setup-matt-pocock-skills"
 [installations.skillz]
 library = "personal"
 entry_kind = "upstream"
-content_hash = "sha256:c9dc2862578563a56cdd9512e6685256b478205ab84c82a3112dd79425c60f9c"
+content_hash = "sha256:2d743e0a1164855da187c37256484119540c98d14f23018752178cc4ee38bcb7"
 source = "cmd:skillz skill install --dir {dir}@0.1.0"
 rev = "0.1.0"
 
