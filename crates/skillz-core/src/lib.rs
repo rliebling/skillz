@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub mod catalog;
+pub mod catalog_currency;
 pub mod deps;
 pub mod drift_diff;
 pub mod fetch;
@@ -34,6 +35,7 @@ pub use ui::{
 };
 
 pub use catalog::{Availability, CatalogEntry};
+pub use catalog_currency::{CatalogCurrencyRow, LibraryCatalogStatusReport};
 pub use library::{
     ensure_library_meta, init_library_skeleton, Contribution, LibraryMeta,
 };
@@ -1978,6 +1980,26 @@ impl App {
             rows.push(ListRow { entry, availability });
         }
         Ok(rows)
+    }
+
+    /// GitHub Upstream Catalog currency for one registered Library (read-only).
+    pub fn library_catalog_status(
+        &self,
+        library_name: &str,
+    ) -> Result<LibraryCatalogStatusReport> {
+        let registry = self.load_registry()?;
+        let record = registry.libraries.get(library_name).ok_or_else(|| {
+            SkillzError::Message(format!(
+                "library `{library_name}` is not in the local registry"
+            ))
+        })?;
+        let meta = LibraryMeta::load(&record.path)?;
+        let cache = self.paths.config_dir.join("cache");
+        let rows = catalog_currency::catalog_currency_rows(&cache, &meta.upstream)?;
+        Ok(LibraryCatalogStatusReport {
+            library_name: library_name.to_string(),
+            rows,
+        })
     }
 
     fn project_skill_names(&self, config: &ProjectConfig) -> Result<std::collections::BTreeSet<String>> {
@@ -6247,6 +6269,73 @@ content_hash = "sha256:dead"
             .expect("list from library cwd");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].entry.name, "demo");
+    }
+
+    #[test]
+    fn library_catalog_status_reports_github_pins() {
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app().library_init(&lib, "personal", false).unwrap();
+        let rev1 = seed_github_cache(&fx, "mattpocock", "skills");
+        let cache_repo = fx
+            .config_dir
+            .join("cache/github/mattpocock/skills");
+        fs::write(
+            cache_repo.join("skills/engineering/grilling/SKILL.md"),
+            "---\nname: grilling\n---\n# newer\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&cache_repo)
+            .args(["add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&cache_repo)
+            .args(["commit", "-m", "newer"])
+            .status()
+            .unwrap();
+        let rev2 = fetch::git_head_rev(&cache_repo).unwrap().unwrap();
+        assert_ne!(rev1, rev2);
+
+        let mut meta = LibraryMeta::new();
+        meta.upstream = vec![
+            crate::library::UpstreamEntry {
+                name: "grilling".into(),
+                source: format!("github:mattpocock/skills/skills/engineering/grilling@{rev1}"),
+                tags: vec![],
+            },
+            crate::library::UpstreamEntry {
+                name: "rex".into(),
+                source: "cmd:rexpad skill install --dir {dir}".into(),
+                tags: vec![],
+            },
+        ];
+        meta.save(&lib).unwrap();
+
+        let behind = fx
+            .app_at(&lib)
+            .library_catalog_status("personal")
+            .unwrap();
+        assert_eq!(behind.library_name, "personal");
+        assert_eq!(behind.rows.len(), 1);
+        assert_eq!(behind.rows[0].name, "grilling");
+        assert!(!behind.rows[0].current);
+        assert_eq!(behind.rows[0].tip_rev, rev2);
+
+        meta.upstream[0].source =
+            format!("github:mattpocock/skills/skills/engineering/grilling@{rev2}");
+        meta.save(&lib).unwrap();
+        let current = fx.app().library_catalog_status("personal").unwrap();
+        assert!(current.rows[0].current);
+
+        let via_cwd = fx
+            .app_at(&lib.join("skills"))
+            .library_catalog_status("personal")
+            .unwrap();
+        assert_eq!(via_cwd.rows.len(), 1);
     }
 
     #[test]

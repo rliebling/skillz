@@ -461,6 +461,20 @@ Examples:
         #[arg(short = 't', long = "tag")]
         tags: Vec<String>,
     },
+    /// GitHub Upstream pin currency vs forge tip (read-only; Tool-Provided omitted)
+    #[command(after_help = "\
+Examples:
+  # Catalog currency for the registered Library covering cwd
+  skillz library status
+
+  # Explicit Library
+  skillz library status -l personal
+")]
+    Status {
+        /// Library name (defaults to the registered Library containing cwd)
+        #[arg(short = 'l', long = "library")]
+        library: Option<String>,
+    },
     /// Bulk-add Upstream Catalog Entries from a GitHub skills repo (Catalog only)
     #[command(after_help = "\
 Examples:
@@ -1657,6 +1671,12 @@ fn run() -> skillz_core::Result<()> {
                 print_skill_table(&rows);
                 Ok(())
             }
+            LibraryCommands::Status { library } => {
+                let name = app.resolve_library_name(library.as_deref())?;
+                let report = app.library_catalog_status(&name)?;
+                print!("{}", report.render_text());
+                Ok(())
+            }
             LibraryCommands::Import {
                 source,
                 library,
@@ -2060,6 +2080,19 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["skillz", "library", "list", "--catalog"]).is_err());
+    }
+
+    #[test]
+    fn library_status_parses_short_library() {
+        let cli = Cli::try_parse_from(["skillz", "library", "status", "-l", "personal"]).unwrap();
+        match cli.command {
+            Some(Commands::Library {
+                command: LibraryCommands::Status { library },
+            }) => {
+                assert_eq!(library.as_deref(), Some("personal"));
+            }
+            other => panic!("expected library status, got {other:?}"),
+        }
     }
 
     #[test]

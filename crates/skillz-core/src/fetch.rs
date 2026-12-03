@@ -129,7 +129,7 @@ pub fn git_head_rev(repo: &Path) -> Result<Option<String>> {
 }
 
 /// Resolve `rev` to a commit object id, if git can see it in `repo`.
-fn git_rev_parse_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
+pub(crate) fn git_rev_parse_commit(repo: &Path, rev: &str) -> Result<Option<String>> {
     let output = Command::new("git")
         .args(["-C"])
         .arg(repo)
@@ -252,6 +252,47 @@ pub fn ensure_github_checkout(cache_root: &Path, source: &GithubSource) -> Resul
         )));
     }
     Ok(dest)
+}
+
+/// Best-effort shallow fetch when the cache clone has an `origin` remote.
+pub fn try_fetch_origin(repo: &Path) -> Result<()> {
+    let has_origin = Command::new("git")
+        .args(["-C"])
+        .arg(repo)
+        .args(["remote", "get-url", "origin"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if has_origin {
+        let _ = Command::new("git")
+            .args(["-C"])
+            .arg(repo)
+            .args(["fetch", "--depth", "1", "origin"])
+            .status();
+    }
+    Ok(())
+}
+
+/// Default-branch tip commit (local `HEAD` when no remote).
+pub fn origin_default_commit(repo: &Path) -> Result<String> {
+    for candidate in [
+        "origin/HEAD",
+        "origin/main",
+        "origin/master",
+        "main",
+        "master",
+        "HEAD",
+    ] {
+        if let Some(rev) = git_rev_parse_commit(repo, candidate)? {
+            return Ok(rev);
+        }
+    }
+    Err(SkillzError::Message(format!(
+        "could not resolve forge tip in {}",
+        repo.display()
+    )))
 }
 
 pub fn resolve_github_skill(
