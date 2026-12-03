@@ -607,6 +607,30 @@ fn run_git_quiet(repo: &Path, args: &[&str]) -> Result<()> {
     run(repo, args)
 }
 
+/// Run `git -C <repo> …` with stdout/stderr captured so clone/fetch progress does not hit the TTY.
+pub(crate) fn git_in_repo_output(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
+        .args(["-C"])
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| SkillzError::Message(format!("git failed: {e}")))
+}
+
+pub(crate) fn git_in_repo_ok(repo: &Path, args: &[&str]) -> bool {
+    git_in_repo_output(repo, args)
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Run `git …` (no `-C`) with stdout/stderr captured — e.g. `git clone`.
+pub(crate) fn git_output(args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|e| SkillzError::Message(format!("git failed: {e}")))
+}
+
 fn stdout(repo: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .args(["-C"])

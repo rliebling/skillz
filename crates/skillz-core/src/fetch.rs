@@ -7,6 +7,7 @@ use std::process::Command;
 use crate::remote_refresh::RemoteRefresh;
 use crate::skill;
 use crate::source::GithubSource;
+use crate::vcs_ops;
 use crate::{Result, SkillzError};
 
 /// A skill directory discovered by walking for `SKILL.md`.
@@ -145,16 +146,14 @@ pub(crate) fn git_rev_parse_commit(repo: &Path, rev: &str) -> Result<Option<Stri
 }
 
 fn git_checkout_detached(repo: &Path, rev: &str) -> Result<()> {
-    let status = Command::new("git")
-        .args(["-C"])
-        .arg(repo)
-        .args(["checkout", "--detach", rev])
-        .status()
-        .map_err(|e| SkillzError::Message(format!("git checkout failed: {e}")))?;
-    if !status.success() {
+    let output =
+        vcs_ops::git_in_repo_output(repo, &["checkout", "--detach", rev])?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
         return Err(SkillzError::Message(format!(
-            "failed to checkout rev `{rev}` in {}",
-            repo.display()
+            "failed to checkout rev `{rev}` in {}: {}",
+            repo.display(),
+            detail.trim()
         )));
     }
     Ok(())
@@ -166,13 +165,8 @@ fn git_checkout_detached(repo: &Path, rev: &str) -> Result<()> {
 /// local tag ref. Resolving via object id / `FETCH_HEAD` avoids treating the
 /// tag name as a pathspec (`git checkout --detach <unresolved>`).
 pub(crate) fn fetch_and_checkout_rev(repo: &Path, rev: &str) -> Result<()> {
-    let fetch_ok = Command::new("git")
-        .args(["-C"])
-        .arg(repo)
-        .args(["fetch", "--depth", "1", "origin", rev])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let fetch_ok =
+        vcs_ops::git_in_repo_ok(repo, &["fetch", "--depth", "1", "--quiet", "origin", rev]);
 
     let target = match git_rev_parse_commit(repo, rev)? {
         Some(id) => id,
@@ -241,11 +235,7 @@ pub fn try_fetch_origin(repo: &Path) -> Result<()> {
         .map(|s| s.success())
         .unwrap_or(false);
     if has_origin {
-        let _ = Command::new("git")
-            .args(["-C"])
-            .arg(repo)
-            .args(["fetch", "--depth", "1", "origin"])
-            .status();
+        let _ = vcs_ops::git_in_repo_ok(repo, &["fetch", "--depth", "1", "--quiet", "origin"]);
     }
     Ok(())
 }

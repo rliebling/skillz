@@ -368,19 +368,21 @@ fn forge_dest(cache_root: &Path, source: &GithubSource) -> PathBuf {
 }
 
 fn clone_forge_shallow(source: &GithubSource, dest: &Path) -> Result<()> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("clone").arg("--depth").arg("1");
+    let url = source.clone_url();
+    let dest_s = dest.to_string_lossy();
+    let mut args: Vec<&str> = vec!["clone", "--depth", "1", "--quiet"];
     if let Some(rev) = &source.rev {
-        cmd.arg("--branch").arg(rev);
+        args.push("--branch");
+        args.push(rev.as_str());
     }
-    cmd.arg(source.clone_url()).arg(dest);
-    let status = cmd
-        .status()
-        .map_err(|e| SkillzError::Message(format!("failed to run git clone: {e}")))?;
-    if !status.success() {
+    args.push(&url);
+    args.push(&dest_s);
+    let output = vcs_ops::git_output(&args)?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
         return Err(SkillzError::Message(format!(
-            "git clone failed for {}",
-            source.clone_url()
+            "git clone failed for {url}: {}",
+            detail.trim()
         )));
     }
     Ok(())
