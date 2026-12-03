@@ -89,6 +89,8 @@ pub enum DriftReason {
         rev: String,
         recovery: String,
     },
+    /// Installation still matches the Lock while Library main has a newer Catalog revision.
+    StaleLock { library: String },
 }
 
 /// Suggested Catalog Entry for an unlocked Installation.
@@ -132,6 +134,7 @@ impl DriftReason {
             DriftReason::HashMismatch { .. } => "hash mismatch",
             DriftReason::PendingReview { .. } => "pending review",
             DriftReason::SquashFallout { .. } => "squash fallout",
+            DriftReason::StaleLock { .. } => "stale lock",
         }
     }
 
@@ -139,7 +142,9 @@ impl DriftReason {
     pub fn fails_check(&self) -> bool {
         !matches!(
             self,
-            DriftReason::PendingReview { .. } | DriftReason::SquashFallout { .. }
+            DriftReason::PendingReview { .. }
+                | DriftReason::SquashFallout { .. }
+                | DriftReason::StaleLock { .. }
         )
     }
 }

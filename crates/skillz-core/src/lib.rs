@@ -1558,6 +1558,7 @@ impl App {
         let root = self.scope_skills_root(&config);
         let mut items = Self::drift_items_for(&root, &lock)?;
         self.append_branch_lock_status(&lock, &mut items)?;
+        self.append_owned_stale_lock_status(&lock, &root, &mut items)?;
         self.attach_unlocked_suggestions(&mut items)?;
         Ok(items)
     }
@@ -1577,6 +1578,7 @@ impl App {
         let mut items = Self::drift_items_for(&root, &lock)?;
         // Branch-lock pending checks need registry paths from this App.
         self.append_branch_lock_status(&lock, &mut items)?;
+        self.append_owned_stale_lock_status(&lock, &root, &mut items)?;
         if self.paths.cwd == project_root {
             self.attach_unlocked_suggestions(&mut items)?;
         }
@@ -1607,6 +1609,85 @@ impl App {
         }
         items.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(())
+    }
+
+    fn append_owned_stale_lock_status(
+        &self,
+        lock: &ProjectLock,
+        skills_root: &Path,
+        items: &mut Vec<DriftItem>,
+    ) -> Result<()> {
+        let hard: std::collections::HashSet<String> = items
+            .iter()
+            .filter(|i| i.reason.fails_check())
+            .map(|i| i.name.clone())
+            .collect();
+        let listed: std::collections::HashSet<String> =
+            items.iter().map(|i| i.name.clone()).collect();
+        for (name, rec) in &lock.installations {
+            if hard.contains(name) || listed.contains(name) {
+                continue;
+            }
+            if let Some(reason) = self.classify_owned_stale_lock(name, rec, skills_root)? {
+                items.push(DriftItem {
+                    name: name.clone(),
+                    reason,
+                    suggestion: None,
+                });
+            }
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(())
+    }
+
+    /// Owned skill still matches its Lock while Library main has newer content (not hash Drift).
+    fn classify_owned_stale_lock(
+        &self,
+        name: &str,
+        rec: &InstallationLock,
+        skills_root: &Path,
+    ) -> Result<Option<DriftReason>> {
+        if rec.entry_kind != EntryKind::Owned || rec.branch.is_some() {
+            return Ok(None);
+        }
+        let install_path = skill::skill_dir(skills_root, name);
+        if !install_path.is_dir() {
+            return Ok(None);
+        }
+        let installed = skill::content_hash(&install_path)?;
+        if installed != rec.content_hash {
+            return Ok(None);
+        }
+        let registry = self.load_registry()?;
+        let record = registry.libraries.get(&rec.library).ok_or_else(|| {
+            SkillzError::Message(format!(
+                "library `{}` is not in the local registry (needed to check stale lock for `{name}`)",
+                rec.library
+            ))
+        })?;
+        let skill_rel = format!("{}/{}", crate::library::SKILLS_DIR, name);
+        let main_skill_hash = if crate::vcs::infer_vcs(&record.path).is_some() {
+            vcs_ops::fetch_remote(&record.path, "origin")?;
+            let main_rev = vcs_ops::main_rev(&record.path)?;
+            let temp = tempfile::tempdir().map_err(|e| {
+                SkillzError::Message(format!("tempdir for stale-lock check: {e}"))
+            })?;
+            if vcs_ops::materialize_tree_at_rev(&record.path, &main_rev, &skill_rel, temp.path())
+                .is_err()
+            {
+                return Ok(None);
+            }
+            skill::content_hash(temp.path()).ok()
+        } else {
+            skill::content_hash(&record.path.join(&skill_rel)).ok()
+        };
+        match main_skill_hash {
+            Some(h) if h == rec.content_hash => Ok(None),
+            Some(_) => Ok(Some(DriftReason::StaleLock {
+                library: rec.library.clone(),
+            })),
+            None => Ok(None),
+        }
     }
 
     fn attach_unlocked_suggestions(&self, items: &mut [DriftItem]) -> Result<()> {
@@ -4929,6 +5010,152 @@ mod tests {
         let body = fs::read_to_string(&hooks[0]).unwrap();
         assert!(body.contains("skillz drift --check"));
         assert!(body.contains("SKILLZ_ALLOW_DRIFT"));
+    }
+
+    #[test]
+    fn owned_stale_lock_soft_drift_diff_and_hash_stays_drift() {
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("grilling", &[]).unwrap();
+        fx.app()
+            .libcommit_authored("grilling", "personal", &[])
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "v1"])
+            .status()
+            .unwrap();
+
+        let lib_skill = lib.join("skills/grilling/SKILL.md");
+        fs::write(
+            &lib_skill,
+            fs::read_to_string(&lib_skill).unwrap() + "\n# library v2\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "v2"])
+            .status()
+            .unwrap();
+
+        let install_path = fx.project_dir.join(".agents/skills/grilling/SKILL.md");
+        let before_install = fs::read_to_string(&install_path).unwrap();
+
+        let drift = fx.app().detect_drift().unwrap();
+        let stale = drift
+            .iter()
+            .find(|d| d.name == "grilling")
+            .expect("stale-lock row");
+        assert!(matches!(stale.reason, DriftReason::StaleLock { .. }));
+        assert!(!stale.reason.fails_check());
+        assert!(
+            !drift.iter().any(|d| d.reason.fails_check()),
+            "stale-only must not fail --check: {drift:?}"
+        );
+
+        let reports = fx
+            .app()
+            .drift_diff_reports(&["grilling".into()], true)
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        let text = reports[0].render_text();
+        assert!(text.contains("stale lock"));
+        assert!(text.contains("what `update` would take"));
+        assert!(text.contains("library main commit:"));
+        assert!(
+            reports[0].sections.iter().any(|s| s.body.contains("# library v2")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read_to_string(&install_path).unwrap(),
+            before_install,
+            "drift diff must not modify Installation"
+        );
+
+        fs::write(
+            &install_path,
+            fs::read_to_string(&install_path).unwrap() + "\n# local edit\n",
+        )
+        .unwrap();
+        let drift = fx.app().detect_drift().unwrap();
+        assert!(
+            drift.iter().any(|d| {
+                d.name == "grilling" && matches!(d.reason, DriftReason::HashMismatch { .. })
+            }),
+            "hash mismatch stays Drift: {drift:?}"
+        );
+        assert!(
+            !drift.iter().any(|d| matches!(d.reason, DriftReason::StaleLock { .. })),
+            "hash mismatch must not be stale lock: {drift:?}"
+        );
+    }
+
+    #[test]
+    fn owned_pending_review_drift_diff_vs_main() {
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("team");
+        fx.app().library_init(&lib, "team", false).unwrap();
+        let mut meta = LibraryMeta::load(&lib).unwrap();
+        meta.contribution = Contribution::Review;
+        meta.save(&lib).unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "skeleton"])
+            .status()
+            .unwrap();
+        fx.app()
+            .project_init(&["team".into()], None)
+            .unwrap();
+        fx.app()
+            .skill_new_with_local("pending", &[], true)
+            .unwrap();
+        let _report = fx
+            .app()
+            .publish_with_options(
+                &["pending".into()],
+                "team",
+                &PublishOptions {
+                    no_push: true,
+                    no_pr: true,
+                    ..PublishOptions::default()
+                },
+            )
+            .unwrap();
+
+        let install_path = fx.project_dir.join(".agents/skills/pending/SKILL.md");
+        let before = fs::read_to_string(&install_path).unwrap();
+        let reports = fx
+            .app()
+            .drift_diff_reports(&["pending".into()], true)
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        let text = reports[0].render_text();
+        assert!(text.contains("pending review"));
+        assert!(text.contains("what `update` would take"));
+        assert!(text.contains("branch"));
+        assert!(!reports[0].sections.is_empty(), "{text}");
+        assert_eq!(
+            fs::read_to_string(&install_path).unwrap(),
+            before,
+            "drift diff must not write Installation"
+        );
     }
 
     #[test]

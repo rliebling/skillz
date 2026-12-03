@@ -1254,6 +1254,9 @@ fn run() -> skillz_core::Result<()> {
                             DriftReason::SquashFallout { recovery, .. } => {
                                 format!("squash fallout — {recovery}")
                             }
+                            DriftReason::StaleLock { library } => format!(
+                                "stale lock (Library `{library}` main has moved; run `update`)"
+                            ),
                         };
                         println!("  {:<width$}  {reason}", item.name, width = name_width);
                     }

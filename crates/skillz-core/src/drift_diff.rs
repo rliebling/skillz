@@ -195,10 +195,115 @@ impl App {
                     kind => Ok(unsupported_kind_report(&item.name, &reason, kind)),
                 }
             }
+            DriftReason::StaleLock { .. } => {
+                let rec = install.ok_or_else(|| {
+                    SkillzError::Message(format!("no Lock for `{}`", item.name))
+                })?;
+                self.examine_owned_update_preview(
+                    item,
+                    &install_path,
+                    rec,
+                    &reason,
+                    full_patch,
+                )
+            }
             DriftReason::PendingReview { .. } | DriftReason::SquashFallout { .. } => {
-                Ok(stub_soft_report(&item.name, &reason, install))
+                let rec = install.ok_or_else(|| {
+                    SkillzError::Message(format!("no Lock for `{}`", item.name))
+                })?;
+                if rec.entry_kind == EntryKind::Owned {
+                    self.examine_owned_update_preview(
+                        item,
+                        &install_path,
+                        rec,
+                        &reason,
+                        full_patch,
+                    )
+                } else {
+                    Ok(stub_soft_report(&item.name, &reason, install))
+                }
             }
         }
+    }
+
+    fn examine_owned_update_preview(
+        &self,
+        item: &DriftItem,
+        install_path: &Path,
+        rec: &InstallationLock,
+        reason: &str,
+        full_patch: bool,
+    ) -> Result<DriftDiffReport> {
+        let installed_hash = skill::content_hash(install_path).ok();
+        let (versions, dates) = owned_meta(self, &item.name, rec, installed_hash.clone())?;
+        let registry = self.load_registry()?;
+        let record = registry.libraries.get(&rec.library).ok_or_else(|| {
+            SkillzError::Message(format!(
+                "library `{}` is not registered",
+                rec.library
+            ))
+        })?;
+        let skill_rel = format!("{SKILLS_DIR}/{}", item.name);
+        let note = owned_soft_note(&item.reason, rec, &versions);
+        let mut sections = Vec::new();
+
+        if let Some(main_rev) = versions.catalog_main_rev.clone() {
+            if crate::vcs::infer_vcs(&record.path).is_some() {
+                let temp = tempfile::tempdir().map_err(|e| {
+                    SkillzError::Message(format!("tempdir for update preview: {e}"))
+                })?;
+                let _ = vcs_ops::materialize_tree_at_rev(
+                    &record.path,
+                    &main_rev,
+                    &skill_rel,
+                    temp.path(),
+                );
+                let label = format!(
+                    "installation vs Library main ({skill_rel} @ {main_rev}) — what `update` would take"
+                );
+                let (body, stat) = tree_diff::diff_skill_trees(
+                    temp.path(),
+                    install_path,
+                    &format!("main@{main_rev}"),
+                    "installation",
+                    full_patch,
+                )?;
+                sections.push(DriftDiffSection {
+                    label,
+                    body,
+                    stat: Some(stat),
+                });
+            } else {
+                let main_path = record.path.join(&skill_rel);
+                if main_path.is_dir() {
+                    let label = format!(
+                        "installation vs Library checkout ({skill_rel}) — what `update` would take"
+                    );
+                    let (body, stat) = tree_diff::diff_skill_trees(
+                        &main_path,
+                        install_path,
+                        "library checkout (main)",
+                        "installation",
+                        full_patch,
+                    )?;
+                    sections.push(DriftDiffSection {
+                        label,
+                        body,
+                        stat: Some(stat),
+                    });
+                }
+            }
+        }
+
+        Ok(DriftDiffReport {
+            name: item.name.clone(),
+            reason: reason.to_string(),
+            entry_kind: Some("owned".into()),
+            note,
+            versions,
+            dates,
+            sections,
+        })
     }
 
     fn examine_unlocked(
@@ -724,6 +829,40 @@ fn unsupported_kind_report(name: &str, reason: &str, kind: EntryKind) -> DriftDi
             locked_at: None,
         },
         sections: Vec::new(),
+    }
+}
+
+fn owned_soft_note(
+    reason: &DriftReason,
+    rec: &InstallationLock,
+    versions: &DriftDiffVersions,
+) -> Option<String> {
+    match reason {
+        DriftReason::StaleLock { library } => Some(format!(
+            "Stale Lock: Installation matches Lock; Library `{library}` main has a newer revision — run `skillz update` to refresh."
+        )),
+        DriftReason::PendingReview {
+            library,
+            branch,
+            rev,
+        } => {
+            let on_main = versions
+                .catalog_main_rev
+                .as_deref()
+                .zip(rec.rev.as_deref())
+                .map(|(main, lock)| main == lock)
+                .unwrap_or(false);
+            let main_line = if on_main {
+                "Lock rev is main tip"
+            } else {
+                "Lock rev is not on main"
+            };
+            Some(format!(
+                "Pending review: Library `{library}`, branch `{branch}`, Lock rev `{rev}` ({main_line})"
+            ))
+        }
+        DriftReason::SquashFallout { recovery, .. } => Some(recovery.clone()),
+        _ => None,
     }
 }
 
