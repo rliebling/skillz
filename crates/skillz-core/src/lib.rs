@@ -18,6 +18,7 @@ pub mod library;
 pub mod migrate;
 pub mod remote_refresh;
 pub mod project;
+pub mod publish_message;
 pub mod registry;
 pub mod skill;
 pub mod source;
@@ -2903,10 +2904,9 @@ impl App {
             Contribution::Review => Some(review_publish_branch_name(names)),
             Contribution::Direct => None,
         };
-        let msg = opts
-            .message
-            .clone()
-            .unwrap_or_else(|| "skillz publish".into());
+        let msg = opts.message.clone().unwrap_or_else(|| {
+            publish_message::default_publish_commit_message(names)
+        });
 
         if opts.dry_run {
             let mut next_steps = Vec::new();
@@ -3135,7 +3135,7 @@ impl App {
                 }
 
                 if pushed && !opts.no_pr {
-                    let title = format!("skillz publish: {}", names.join(", "));
+                    let title = publish_message::publish_commit_title(names);
                     let pr_result = match &opts.mock_pr {
                         Some(r) => r.clone(),
                         None => vcs_ops::try_open_merge_request(&lib_path, branch, &title),
