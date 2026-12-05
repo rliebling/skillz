@@ -826,6 +826,24 @@ impl App {
         deps::find_dependants(&root, name, &retained)
     }
 
+    /// Default Library commit message for a publish batch (`created` = Catalog create).
+    fn publish_commit_message_for_names(
+        &self,
+        library_name: &str,
+        names: &[&str],
+    ) -> Result<String> {
+        let catalog_names: std::collections::HashSet<String> = self
+            .list_skills(Some(library_name), &[], true, false)?
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        let changes: Vec<(&str, bool)> = names
+            .iter()
+            .map(|name| (*name, !catalog_names.contains(*name)))
+            .collect();
+        Ok(publish_message::default_publish_commit_message(&changes))
+    }
+
     /// Apply one Drift review action to a skill in the current scope.
     ///
     /// Remove does not re-print reverse-dep warnings (shown at confirm /
@@ -859,22 +877,21 @@ impl App {
                             &[name.to_string()],
                             &library,
                             PublishMode::Auto,
-                            Some("interactive publish"),
+                            None,
                         )?;
                         return Ok("published");
                     }
                 }
                 // Unlocked / no Local: Branch Lock edit path via first writable Binding.
                 if let Some(sug) = self.suggest_catalog_match(name)? {
-                    self.libcommit_branch(
-                        name,
-                        Some(&sug.library),
-                        Some("interactive publish"),
-                        &[],
-                    )?;
+                    let msg = self.publish_commit_message_for_names(&sug.library, &[name])?;
+                    self.libcommit_branch(name, Some(&sug.library), Some(&msg), &[])?;
                     return Ok("published");
                 }
-                self.libcommit_branch(name, None, Some("interactive publish"), &[])?;
+                let config = self.load_scope_config()?;
+                let library = self.first_writable_binding(&config)?.to_string();
+                let msg = self.publish_commit_message_for_names(&library, &[name])?;
+                self.libcommit_branch(name, None, Some(&msg), &[])?;
                 Ok("published")
             }
             DriftAction::Update => {
@@ -4857,6 +4874,53 @@ mod tests {
         assert_eq!(
             drift[0].suggestion.as_ref().unwrap().exact_match,
             Some(false)
+        );
+    }
+
+    #[test]
+    fn drift_publish_uses_standard_library_commit_message() {
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "library.toml", "skills"])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "skeleton"])
+            .status()
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app()
+            .skill_new("demo-skill", &["process".into()])
+            .unwrap();
+        fx.app()
+            .libcommit_authored("demo-skill", "personal", &[])
+            .unwrap();
+        fs::write(
+            fx.project_dir
+                .join(".agents/skills/demo-skill/SKILL.md"),
+            "---\nname: demo-skill\ntags: [process]\n---\n# changed\n",
+        )
+        .unwrap();
+        assert!(!fx.app().detect_drift().unwrap().is_empty());
+
+        fx.app()
+            .apply_drift_action("demo-skill", DriftAction::Publish)
+            .unwrap();
+
+        let subject = std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "skillz publish (update): demo-skill"
         );
     }
 
