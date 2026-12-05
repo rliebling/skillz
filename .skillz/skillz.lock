@@ -34,8 +34,11 @@ rev = "3d9185a6ded5229b03fecdeb52f8eb55a30e7d32"
 branch = "skillz/pre-change-protocol"
 
 [installations.setup-beads-tracker]
-library = "local"
-entry_kind = "local"
+library = "personal"
+entry_kind = "owned"
+content_hash = "sha256:40276c05c5aee8d9a99bed93ca1347fb61b6fef527d21b25df0c6763edc54eb4"
+rev = "e6ee5be209365b61842f7fe7952d7f6adf4491e2"
+locked_at = "2026-12-07T19:12:13.111274Z"
 
 [installations.setup-matt-pocock-skills]
 library = "personal"
@@ -47,9 +50,10 @@ branch = "skillz/setup-matt-pocock-skills"
 [installations.skillz]
 library = "personal"
 entry_kind = "upstream"
-content_hash = "sha256:2d743e0a1164855da187c37256484119540c98d14f23018752178cc4ee38bcb7"
+content_hash = "sha256:17a5b615ed63e228122394311dd3319b0f94f1063762d25c5ac08173d12955f6"
 source = "cmd:skillz skill install --dir {dir}@0.1.0"
 rev = "0.1.0"
+locked_at = "2026-12-04T06:23:18.115388Z"
 
 [installations.source-control]
 library = "personal"
