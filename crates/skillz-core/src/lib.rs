@@ -826,6 +826,70 @@ impl App {
         deps::find_dependants(&root, name, &retained)
     }
 
+    /// `migrate` → Publish to Library: same VCS unit as `skillz publish`.
+    fn migrate_publish_to_library(&self, name: &str, library_name: &str) -> Result<()> {
+        let in_catalog = self
+            .list_skills(Some(library_name), &[], true, false)?
+            .iter()
+            .any(|r| r.entry.name == name);
+        let lock = self.load_scope_lock()?;
+        let needs_owned_for_update = in_catalog
+            && lock
+                .installations
+                .get(name)
+                .map(|r| r.entry_kind == EntryKind::Local)
+                .unwrap_or(true);
+        drop(lock);
+
+        if self.load_scope_lock()?.installations.get(name).is_none() {
+            self.set_local_authored(name)?;
+        }
+        if needs_owned_for_update {
+            self.upgrade_local_lock_for_owned_publish(name, library_name)?;
+        }
+        self.publish_skills(
+            &[name.to_string()],
+            library_name,
+            PublishMode::Auto,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Local Lock + existing Owned Catalog → Owned Lock so `publish` plans an update.
+    fn upgrade_local_lock_for_owned_publish(
+        &self,
+        name: &str,
+        library_name: &str,
+    ) -> Result<()> {
+        let config = self.load_scope_config()?;
+        let mut lock = self.load_scope_lock()?;
+        let rec = lock.installations.get(name).cloned().ok_or_else(|| {
+            SkillzError::Message(format!("skill `{name}` has no Lock"))
+        })?;
+        if rec.entry_kind != EntryKind::Local {
+            return Ok(());
+        }
+        let project_skill = skill::skill_dir(&self.scope_skills_root(&config), name);
+        let hash = skill::content_hash(&project_skill)?;
+        lock.installations.insert(
+            name.to_string(),
+            InstallationLock {
+                library: library_name.to_string(),
+                entry_kind: EntryKind::Owned,
+                content_hash: hash,
+                source: rec.source,
+                rev: rec.rev,
+                branch: rec.branch,
+                overlay_from_library: rec.overlay_from_library,
+                overlay_from_entry: rec.overlay_from_entry,
+                locked_at: rec.locked_at,
+            },
+        );
+        self.save_scope_lock(&lock)?;
+        Ok(())
+    }
+
     /// Default Library commit message for a publish batch (`created` = Catalog create).
     fn publish_commit_message_for_names(
         &self,
@@ -1587,7 +1651,7 @@ impl App {
                 Ok(())
             }
             MigrateAction::PublishToLibrary { library } => {
-                self.libcommit_authored(name, library, &[])?;
+                self.migrate_publish_to_library(name, library)?;
                 Ok(())
             }
             MigrateAction::NeedsPrompt => Err(SkillzError::Message(
@@ -3353,8 +3417,11 @@ impl App {
         skill::copy_skill_tree(&project_skill, &owned)?;
 
         let branch = format!("skillz/{name}");
-        let msg = message.unwrap_or("skillz libcommit Branch Lock");
-        let commit = vcs_ops::commit_on_branch(&lib_path, &branch, msg, &[&owned])?;
+        let msg = match message {
+            Some(m) => m.to_string(),
+            None => self.publish_commit_message_for_names(&target_library, &[name])?,
+        };
+        let commit = vcs_ops::commit_on_branch(&lib_path, &branch, &msg, &[&owned])?;
 
         let (overlay_from_library, overlay_from_entry) = match overlay_from {
             Some((lib, entry)) => (Some(lib), Some(entry)),
@@ -4921,6 +4988,122 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&subject.stdout).trim(),
             "skillz publish (update): demo-skill"
+        );
+    }
+
+    #[test]
+    fn migrate_publish_uses_standard_library_commit_message() {
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "library.toml", "skills"])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "skeleton"])
+            .status()
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("migrate-demo", &[]).unwrap();
+        fx.app()
+            .libcommit_authored("migrate-demo", "personal", &[])
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "skills/migrate-demo"])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "catalog seed"])
+            .status()
+            .unwrap();
+        fs::write(
+            fx.project_dir
+                .join(".agents/skills/migrate-demo/SKILL.md"),
+            "---\nname: migrate-demo\n---\n# changed\n",
+        )
+        .unwrap();
+        fx.app().set_local_authored("migrate-demo").unwrap();
+
+        fx.app()
+            .apply_migrate_action(
+                "migrate-demo",
+                &MigrateAction::PublishToLibrary {
+                    library: "personal".into(),
+                },
+            )
+            .unwrap();
+
+        let subject = std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "skillz publish (update): migrate-demo"
+        );
+    }
+
+    #[test]
+    fn libcommit_branch_default_message_matches_publish_style() {
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "library.toml", "skills"])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "skeleton"])
+            .status()
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("branch-msg", &[]).unwrap();
+        fx.app()
+            .libcommit_authored("branch-msg", "personal", &[])
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "skills/branch-msg"])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "catalog seed"])
+            .status()
+            .unwrap();
+        fs::write(
+            fx.project_dir
+                .join(".agents/skills/branch-msg/SKILL.md"),
+            "---\nname: branch-msg\n---\n# changed\n",
+        )
+        .unwrap();
+        fx.app()
+            .libcommit_branch("branch-msg", None, None, &[])
+            .unwrap();
+
+        let subject = std::process::Command::new("git")
+            .args([
+                "-C",
+                lib.to_str().unwrap(),
+                "log",
+                "-1",
+                "skillz/branch-msg",
+                "--format=%s",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "skillz publish (update): branch-msg"
         );
     }
 
