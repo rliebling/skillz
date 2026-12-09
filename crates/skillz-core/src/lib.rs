@@ -1802,9 +1802,19 @@ impl App {
             let temp = tempfile::tempdir().map_err(|e| {
                 SkillzError::Message(format!("tempdir for stale-lock check: {e}"))
             })?;
-            if vcs_ops::materialize_tree_at_rev(&record.path, &main_rev, &skill_rel, temp.path())
-                .is_err()
-            {
+            if let Err(e) = vcs_ops::materialize_tree_at_rev(
+                &record.path,
+                &main_rev,
+                &skill_rel,
+                temp.path(),
+            ) {
+                crate::vcs_ops::soft_warn(
+                    format!("owned-stale-lock-materialize:{}:{name}", rec.library),
+                    format!(
+                        "could not read owned skill `{name}` on library `{}` main for stale-lock check: {e}",
+                        rec.library
+                    ),
+                );
                 return Ok(None);
             }
             skill::content_hash(temp.path()).ok()
@@ -5855,6 +5865,71 @@ mod tests {
             fs::read_to_string(&install_path).unwrap(),
             before_install,
             "drift diff must not modify Installation"
+        );
+    }
+
+    #[test]
+    fn owned_stale_lock_materialize_failure_soft_warn() {
+        use crate::vcs_ops::{clear_soft_warns_for_test, soft_warn_messages_for_test};
+
+        clear_soft_warns_for_test();
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("grilling", &[]).unwrap();
+        fx.app()
+            .libcommit_authored("grilling", "personal", &[])
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "v1"])
+            .status()
+            .unwrap();
+
+        let skill_dir = lib.join("skills/grilling");
+        fs::remove_dir_all(&skill_dir).unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "-A", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                lib.to_str().unwrap(),
+                "commit",
+                "-m",
+                "remove skill from main",
+            ])
+            .status()
+            .unwrap();
+
+        let drift = fx.app().detect_drift().unwrap();
+        assert!(
+            !drift.iter().any(|d| d.name == "grilling"),
+            "materialize failure must not emit stale-lock row: {drift:?}"
+        );
+        assert!(
+            !drift.iter().any(|d| d.reason.fails_check()),
+            "materialize failure must not fail --check: {drift:?}"
+        );
+
+        let warns = soft_warn_messages_for_test();
+        assert_eq!(
+            warns
+                .iter()
+                .filter(|w| w.contains("grilling") && w.contains("personal"))
+                .count(),
+            1,
+            "expected one stale-lock materialize warning: {warns:?}"
         );
     }
 
