@@ -5690,6 +5690,83 @@ mod tests {
     }
 
     #[test]
+    fn owned_stale_lock_jj_cross_cwd_drift_diff() {
+        if !std::process::Command::new("jj")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_jj_colocate(&lib).unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("grilling", &[]).unwrap();
+        fx.app()
+            .libcommit_authored("grilling", "personal", &[])
+            .unwrap();
+        vcs_ops::commit_on_main(&lib, "v1", &[&lib]).unwrap();
+
+        let lib_skill = lib.join("skills/grilling/SKILL.md");
+        fs::write(
+            &lib_skill,
+            fs::read_to_string(&lib_skill).unwrap() + "\n# library v2\n",
+        )
+        .unwrap();
+        vcs_ops::commit_on_main(&lib, "v2", &[&lib]).unwrap();
+
+        let install_path = fx.project_dir.join(".agents/skills/grilling/SKILL.md");
+        let before_install = fs::read_to_string(&install_path).unwrap();
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&fx.project_dir).unwrap();
+        let drift = fx.app().detect_drift_in(&fx.project_dir).unwrap();
+        std::env::set_current_dir(&prev_cwd).unwrap();
+
+        let stale = drift
+            .iter()
+            .find(|d| d.name == "grilling")
+            .expect("stale-lock row");
+        assert!(matches!(stale.reason, DriftReason::StaleLock { .. }));
+        assert!(!stale.reason.fails_check());
+        assert!(
+            !drift.iter().any(|d| d.reason.fails_check()),
+            "stale-only must not fail --check: {drift:?}"
+        );
+
+        std::env::set_current_dir(&fx.project_dir).unwrap();
+        let reports = fx
+            .app()
+            .drift_diff_reports(&["grilling".into()], true)
+            .unwrap();
+        std::env::set_current_dir(&prev_cwd).unwrap();
+
+        assert_eq!(reports.len(), 1);
+        let text = reports[0].render_text();
+        assert!(text.contains("stale lock"));
+        assert!(text.contains("what `update` would take"));
+        assert!(text.contains("library main commit:"));
+        assert!(
+            reports[0].sections.iter().any(|s| s.body.contains("# library v2")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read_to_string(&install_path).unwrap(),
+            before_install,
+            "drift diff must not modify Installation"
+        );
+    }
+
+    #[test]
     fn github_stale_lock_soft_drift_diff_and_hash_stays_drift() {
         let fx = Fixture::new();
         fx.app()

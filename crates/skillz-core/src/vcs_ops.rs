@@ -805,6 +805,16 @@ pub fn commit_date_rfc3339(repo: &Path, rev: &str) -> Result<Option<String>> {
     }
 }
 
+/// jj fileset spelling for a repo-relative path when using `jj -R` from another cwd.
+fn jj_repo_relative_fileset(rel: &str) -> String {
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() {
+        String::new()
+    } else {
+        format!("root:{rel}")
+    }
+}
+
 fn parse_jj_committer_timestamp(log_block: &str) -> Option<String> {
     for line in log_block.lines() {
         let line = line.trim();
@@ -846,12 +856,15 @@ pub fn list_paths_at_rev(repo: &Path, rev: &str, prefix: &str) -> Result<Vec<Str
                 .collect())
         }
         Some(Vcs::Jj) => {
-            let args = if prefix.is_empty() {
-                vec!["file", "list", "-r", rev]
+            let fileset = jj_repo_relative_fileset(prefix);
+            let out = if fileset.is_empty() {
+                stdout_jj(repo, &["file", "list", "-r", rev, "-T", "path"])?
             } else {
-                vec!["file", "list", "-r", rev, prefix]
+                stdout_jj(
+                    repo,
+                    &["file", "list", "-r", rev, "-T", "path", &fileset],
+                )?
             };
-            let out = stdout_jj(repo, &args)?;
             Ok(out
                 .lines()
                 .map(|l| l.trim().to_string())
@@ -882,10 +895,19 @@ pub fn read_blob_at_rev(repo: &Path, rev: &str, rel_path: &str) -> Result<Vec<u8
             Ok(output.stdout)
         }
         Some(Vcs::Jj) => {
+            let fileset = jj_repo_relative_fileset(rel_path);
             let output = Command::new("jj")
                 .args(["-R"])
                 .arg(repo)
-                .args(["--ignore-working-copy", "file", "show", "-r", rev, "--", rel_path])
+                .args([
+                    "--ignore-working-copy",
+                    "file",
+                    "show",
+                    "-r",
+                    rev,
+                    "--",
+                    &fileset,
+                ])
                 .output()
                 .map_err(|e| SkillzError::Message(format!("jj file show failed: {e}")))?;
             if !output.status.success() {
@@ -958,11 +980,30 @@ pub fn init_git_repo(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Colocated jj repo rooted at `path` (tests).
+pub fn init_jj_colocate(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|e| {
+        SkillzError::Message(format!("failed to create {}: {e}", path.display()))
+    })?;
+    let status = Command::new("jj")
+        .args(["git", "init", "--colocate"])
+        .current_dir(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| SkillzError::Message(format!("jj git init failed: {e}")))?;
+    if !status.success() {
+        return Err(SkillzError::Message(
+            "jj git init --colocate failed".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
     use std::sync::Mutex;
 
     /// Soft-warn map is process-global; serialize tests that assert on it.
@@ -970,18 +1011,6 @@ mod tests {
 
     fn temp_dir() -> tempfile::TempDir {
         tempfile::tempdir().expect("tempdir")
-    }
-
-    fn init_jj_colocate(repo: &Path) {
-        fs::create_dir_all(repo).unwrap();
-        let status = Command::new("jj")
-            .args(["git", "init", "--colocate"])
-            .current_dir(repo)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("jj git init");
-        assert!(status.success(), "jj git init --colocate failed");
     }
 
     fn msgs_for(repo: &Path) -> Vec<String> {
@@ -1054,7 +1083,7 @@ mod tests {
         clear_soft_warns_for_test();
         let tmp = temp_dir();
         let repo = tmp.path().join("lib");
-        init_jj_colocate(&repo);
+        init_jj_colocate(&repo).unwrap();
         // Fresh jj repo: no remotes, no main bookmark.
         assert!(!jj_has_any_remote(&repo));
         assert!(!jj_bookmark_exists(&repo, "main"));
@@ -1089,8 +1118,30 @@ mod tests {
         }
         let tmp = temp_dir();
         let repo = tmp.path().join("lib");
-        init_jj_colocate(&repo);
+        init_jj_colocate(&repo).unwrap();
         assert!(!jj_bookmark_exists(&repo, "main"));
         assert!(!jj_bookmark_exists(&repo, "does-not-exist"));
+    }
+
+    #[test]
+    fn jj_list_paths_at_rev_cross_cwd_uses_root_fileset() {
+        if !which_bin("jj") {
+            return;
+        }
+        let tmp = temp_dir();
+        let repo = tmp.path().join("lib");
+        init_jj_colocate(&repo).unwrap();
+        fs::create_dir_all(repo.join("skills/foo")).unwrap();
+        fs::write(repo.join("skills/foo/SKILL.md"), "hi").unwrap();
+        run_jj(&repo, &["describe", "-m", "init"]).unwrap();
+        run_jj(&repo, &["bookmark", "set", "main", "-r", "@"]).unwrap();
+        run_jj(&repo, &["new"]).unwrap();
+        let rev = main_rev(&repo).unwrap();
+
+        let paths = list_paths_at_rev(&repo, &rev, "skills/foo").unwrap();
+        assert_eq!(paths, ["skills/foo/SKILL.md"]);
+
+        let bytes = read_blob_at_rev(&repo, &rev, "skills/foo/SKILL.md").unwrap();
+        assert_eq!(bytes, b"hi");
     }
 }
