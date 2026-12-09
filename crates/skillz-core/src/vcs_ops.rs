@@ -1327,4 +1327,36 @@ mod tests {
         let bytes = read_blob_at_rev(&repo, &rev, "skills/foo/SKILL.md").unwrap();
         assert_eq!(bytes, b"hi");
     }
+
+    #[test]
+    fn jj_materialize_multi_file_skill_from_foreign_cwd() {
+        if !which_bin("jj") {
+            return;
+        }
+        let tmp = temp_dir();
+        let repo = tmp.path().join("lib");
+        let foreign = tmp.path().join("foreign-cwd");
+        fs::create_dir_all(foreign.join("nested")).unwrap();
+        init_jj_colocate(&repo).unwrap();
+        fs::create_dir_all(repo.join("skills/foo/references")).unwrap();
+        fs::write(repo.join("skills/foo/SKILL.md"), "skill").unwrap();
+        fs::write(repo.join("skills/foo/references/doc.md"), "doc").unwrap();
+        run_jj(&repo, &["describe", "-m", "init"]).unwrap();
+        run_jj(&repo, &["bookmark", "set", "main", "-r", "@"]).unwrap();
+        run_jj(&repo, &["new"]).unwrap();
+        let rev = main_rev(&repo).unwrap();
+
+        let dest = tempfile::tempdir().expect("tempdir");
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&foreign).unwrap();
+        let materialized =
+            materialize_tree_at_rev(&repo, &rev, "skills/foo", dest.path());
+        std::env::set_current_dir(prev).unwrap();
+        materialized.expect("materialize from foreign cwd");
+
+        assert!(dest.path().join("SKILL.md").is_file());
+        assert!(dest.path().join("references/doc.md").is_file());
+        let hash = crate::skill::content_hash(dest.path()).expect("hash");
+        assert!(!hash.is_empty());
+    }
 }

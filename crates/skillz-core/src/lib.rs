@@ -5868,6 +5868,77 @@ mod tests {
         );
     }
 
+    /// Regression: jj `file list -T path` concatenated multiple paths (broken materialize).
+    /// Real skills like `source-control` have SKILL.md + references + scripts; stale-lock
+    /// must work when `detect_drift` runs from a managed project cwd, not the library repo.
+    #[test]
+    fn owned_stale_lock_jj_cross_cwd_multi_file_skill() {
+        use crate::vcs_ops::{clear_soft_warns_for_test, soft_warn_messages_for_test};
+
+        if !std::process::Command::new("jj")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        clear_soft_warns_for_test();
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_jj_colocate(&lib).unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("source-like", &[]).unwrap();
+        let skill_dir = fx.project_dir.join(".agents/skills/source-like");
+        fs::create_dir_all(skill_dir.join("references")).unwrap();
+        fs::write(
+            skill_dir.join("references/issue-tracker.md"),
+            "# issue tracker\n",
+        )
+        .unwrap();
+        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        fs::write(skill_dir.join("scripts/helper"), "#!/bin/sh\necho ok\n").unwrap();
+        fx.app()
+            .libcommit_authored("source-like", "personal", &[])
+            .unwrap();
+        vcs_ops::commit_on_main(&lib, "v1", &[&lib]).unwrap();
+
+        let ref_path = lib.join("skills/source-like/references/issue-tracker.md");
+        fs::write(
+            &ref_path,
+            fs::read_to_string(&ref_path).unwrap() + "\n## v2 on library main\n",
+        )
+        .unwrap();
+        vcs_ops::commit_on_main(&lib, "v2", &[&lib]).unwrap();
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&fx.project_dir).unwrap();
+        let drift = fx.app().detect_drift_in(&fx.project_dir).unwrap();
+        let warns = soft_warn_messages_for_test();
+        std::env::set_current_dir(&prev_cwd).unwrap();
+
+        assert!(
+            !warns.iter().any(|m| {
+                m.contains("could not read owned skill")
+                    || m.contains("owned-stale-lock-materialize")
+            }),
+            "multi-file jj materialize for stale-lock must succeed: {warns:?}"
+        );
+        let stale = drift
+            .iter()
+            .find(|d| d.name == "source-like")
+            .expect("stale-lock row for multi-file owned skill");
+        assert!(matches!(stale.reason, DriftReason::StaleLock { .. }));
+        assert!(!stale.reason.fails_check());
+    }
+
     #[test]
     fn owned_stale_lock_materialize_failure_soft_warn() {
         use crate::vcs_ops::{clear_soft_warns_for_test, soft_warn_messages_for_test};
