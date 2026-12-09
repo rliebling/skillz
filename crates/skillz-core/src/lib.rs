@@ -1941,7 +1941,13 @@ impl App {
         let catalog_cmd = self.cmd_catalog_template(name, rec)?;
         let probed = match catalog_cmd.probe_version() {
             Ok(p) => p,
-            Err(_) => return Ok(None),
+            Err(e) => {
+                crate::vcs_ops::soft_warn(
+                    format!("tool-currency-probe:{name}"),
+                    format!("could not probe tool version for skill `{name}`: {e}"),
+                );
+                return Ok(Some(DriftReason::ToolCurrencyProbeUnavailable { locked }));
+            }
         };
         if probed == locked {
             return Ok(None);
@@ -6580,6 +6586,91 @@ exit 1
                 .any(|s| s.label.contains("what the tool would write now")),
             "{}",
             hash_diff[0].render_text()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_tool_currency_probe_failure_soft_warn_and_diff() {
+        use crate::vcs_ops::{clear_soft_warns_for_test, soft_warn_messages_for_test};
+
+        clear_soft_warns_for_test();
+        let fx = Fixture::new();
+        let root = fx.libs_dir.parent().unwrap().to_path_buf();
+        let tool = root.join("fake-tool");
+        write_fake_tool_version(&tool, "9.9.9");
+        let tool_s = tool.display().to_string();
+
+        fx.app()
+            .library_init(&fx.libs_dir.join("personal"), "personal", false)
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+
+        let skill_dir = fx.project_dir.join(".agents/skills/fake-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: fake-skill\ndescription: seed\n---\n# seed\n",
+        )
+        .unwrap();
+
+        let version_probe = root.join("fake-tool-version-probe");
+        write_fake_tool_version(&version_probe, "9.9.9");
+        let version_s = version_probe.display().to_string();
+        let source = format!(
+            "cmd:{tool_s} skill install --dir {{dir}}|version:{version_s} --version"
+        );
+        let lock = fx
+            .app()
+            .libcommit_upstream("fake-skill", "personal", Some(&source), &[])
+            .unwrap();
+        assert_eq!(lock.rev.as_deref(), Some("9.9.9"));
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&version_probe, "#!/bin/sh\nexit 1\n").unwrap();
+            let mut perms = fs::metadata(&version_probe).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&version_probe, perms).unwrap();
+        }
+
+        let drift = fx.app().detect_drift().unwrap();
+        let row = drift
+            .iter()
+            .find(|d| d.name == "fake-skill")
+            .expect("probe unavailable row");
+        assert!(
+            matches!(
+                &row.reason,
+                DriftReason::ToolCurrencyProbeUnavailable { locked }
+                    if locked == "9.9.9"
+            ),
+            "{drift:?}"
+        );
+        assert!(!row.reason.fails_check());
+        assert!(
+            !drift.iter().any(|d| d.reason.fails_check()),
+            "probe failure must not fail --check: {drift:?}"
+        );
+
+        let warns = soft_warn_messages_for_test();
+        assert!(
+            warns.iter().any(|w| w.contains("fake-skill")),
+            "expected soft_warn for probe failure: {warns:?}"
+        );
+
+        let reports = fx
+            .app()
+            .drift_diff_reports(&["fake-skill".into()], true)
+            .unwrap();
+        let text = reports[0].render_text();
+        assert!(text.contains("probe unavailable"));
+        assert!(text.contains("PATH `unavailable`"));
+        assert!(
+            !text.contains("Probed tool: 9.9.9"),
+            "must not pretend PATH equals Lock when probe failed: {text}"
         );
     }
 

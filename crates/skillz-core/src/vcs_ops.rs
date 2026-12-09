@@ -11,7 +11,7 @@ use crate::{Result, SkillzError};
 /// Soft advisories printed at most once per process key (e.g. per library path).
 static SOFT_WARNS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
-fn soft_warn(key: String, message: String) {
+pub(crate) fn soft_warn(key: String, message: String) {
     let mut map = match SOFT_WARNS.lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),

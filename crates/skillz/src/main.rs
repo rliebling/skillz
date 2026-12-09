@@ -1260,6 +1260,9 @@ fn run() -> skillz_core::Result<()> {
                             DriftReason::ToolCurrency { locked, probed } => format!(
                                 "tool currency (Lock tool `{locked}`, PATH has `{probed}`)"
                             ),
+                            DriftReason::ToolCurrencyProbeUnavailable { locked } => format!(
+                                "tool currency (Lock tool `{locked}`; PATH version probe unavailable)"
+                            ),
                         };
                         println!("  {:<width$}  {reason}", item.name, width = name_width);
                     }

@@ -94,6 +94,8 @@ pub enum DriftReason {
     StaleLock { library: String },
     /// Tool-Provided: Installation matches the Lock but PATH probes a different tool version.
     ToolCurrency { locked: String, probed: String },
+    /// Tool-Provided: Installation matches the Lock but the PATH version probe failed.
+    ToolCurrencyProbeUnavailable { locked: String },
 }
 
 /// Suggested Catalog Entry for an unlocked Installation.
@@ -139,6 +141,7 @@ impl DriftReason {
             DriftReason::SquashFallout { .. } => "squash fallout",
             DriftReason::StaleLock { .. } => "stale lock",
             DriftReason::ToolCurrency { .. } => "tool currency",
+            DriftReason::ToolCurrencyProbeUnavailable { .. } => "tool currency (probe unavailable)",
         }
     }
 
@@ -150,6 +153,7 @@ impl DriftReason {
                 | DriftReason::SquashFallout { .. }
                 | DriftReason::StaleLock { .. }
                 | DriftReason::ToolCurrency { .. }
+                | DriftReason::ToolCurrencyProbeUnavailable { .. }
         )
     }
 }

@@ -12,8 +12,8 @@ Legend: **Keep** = intentional filter; **Fix** = infrastructure failure should w
 | Owned stale lock — hash at main | same | `content_hash(...).ok()` → `None` | **Fix** (minor) | **z-4ib.2** |
 | GitHub stale lock — filters | `lib.rs` `classify_github_stale_lock` | Early `Ok(None)` on kind/branch/hash/source | **Keep** | — |
 | GitHub stale lock — forge/network | same | `ensure_forge`, `git_rev_parse_commit` propagate `Err` | **Keep** | — |
-| Tool currency — probe | `lib.rs` `classify_tool_currency` | `probe_version` `Err(_)` → `Ok(None)` | **Fix** | **z-4ib.1** |
-| Tool currency — drift diff | `drift_diff.rs` `examine_upstream_cmd_provided` | `probe_version` err → use `locked` as probed | **Fix** | **z-4ib.1** |
+| Tool currency — probe | `lib.rs` `classify_tool_currency` | `probe_version` `Err` → `soft_warn` + `ToolCurrencyProbeUnavailable` (soft) | **Fixed** | **z-4ib.1** |
+| Tool currency — drift diff | `drift_diff.rs` `examine_upstream_cmd_provided` | probe err → omit probed rev, note + label `unavailable` | **Fixed** | **z-4ib.1** |
 | Branch / pending review | `lib.rs` `classify_branch_lock` | `branch: None` → skip; merged rev → `Ok(None)` | **Keep** | — |
 | Branch / pending review — VCS | same | `ensure_rev`, registry errors propagate | **Keep** | — |
 | Drift diff — owned main preview | `drift_diff.rs` `examine_owned_update_preview` | `let _ = materialize_tree_at_rev(...)` then diff | **Fix** | **z-4ib.3** |
@@ -45,9 +45,7 @@ Early exits are correct: wrong `entry_kind`, branch locks, hash mismatch, non-`g
 
 ### Tool currency (`classify_tool_currency` / drift diff)
 
-When installation matches lock hash but the catalog `cmd:` template’s `probe_version()` fails (binary missing, command error, timeout), drift **omits** the tool-currency row entirely. Drift diff substitutes the locked version as “probed”, which can show a **misleading** empty or self diff.
-
-**Recommendation:** Soft drift row or stderr warning naming skill + probe error; drift diff should surface probe failure in versions/note instead of faking `probed == locked`.
+When installation matches lock hash but the catalog `cmd:` template’s `probe_version()` fails (binary missing, command error, timeout), drift emits a **once-per-process** `soft_warn` and a soft `ToolCurrencyProbeUnavailable` row (does not fail `drift --check`). Drift diff omits `probed_tool_rev` and labels PATH `unavailable` instead of substituting the Lock rev.
 
 ### Branch lock (`classify_branch_lock`)
 

@@ -264,7 +264,20 @@ impl App {
                     rec,
                     &reason,
                     full_patch,
-                    Some((locked.as_str(), probed.as_str())),
+                    Some((locked.as_str(), Some(probed.as_str()))),
+                )
+            }
+            DriftReason::ToolCurrencyProbeUnavailable { locked } => {
+                let rec = install.ok_or_else(|| {
+                    SkillzError::Message(format!("no Lock for `{}`", item.name))
+                })?;
+                self.examine_upstream_cmd_provided(
+                    &item.name,
+                    &install_path,
+                    rec,
+                    &reason,
+                    full_patch,
+                    Some((locked.as_str(), None)),
                 )
             }
         }
@@ -693,7 +706,7 @@ impl App {
         rec: &InstallationLock,
         reason: &str,
         full_patch: bool,
-        tool_versions: Option<(&str, &str)>,
+        tool_versions: Option<(&str, Option<&str>)>,
     ) -> Result<DriftDiffReport> {
         let catalog = self.cmd_catalog_template(name, rec)?;
         let locked = match tool_versions {
@@ -705,31 +718,58 @@ impl App {
                     .and_then(|p| p.rev)
             }).unwrap_or_default(),
         };
-        let probed = match tool_versions {
-            Some((_, p)) => p.to_string(),
-            None => catalog.probe_version().unwrap_or_else(|_| locked.clone()),
+        let (probed, probe_note) = match tool_versions {
+            Some((_, Some(p))) => (Some(p.to_string()), None),
+            Some((_, None)) => (
+                None,
+                Some(format!(
+                    "Tool version probe unavailable (Lock tool `{locked}`)."
+                )),
+            ),
+            None => match catalog.probe_version() {
+                Ok(p) => (Some(p), None),
+                Err(e) => {
+                    vcs_ops::soft_warn(
+                        format!("tool-currency-probe:{name}"),
+                        format!("could not probe tool version for skill `{name}`: {e}"),
+                    );
+                    (
+                        None,
+                        Some(format!("Tool version probe failed: {e}")),
+                    )
+                }
+            },
         };
         let installed_hash = skill::content_hash(install_path).ok();
         let (versions, dates) =
-            upstream_cmd_meta(self, name, rec, installed_hash, &locked, &probed)?;
+            upstream_cmd_meta(self, name, rec, installed_hash, &locked, probed.as_deref())?;
         let baseline = materialize_cmd_catalog(&catalog, name)?;
+        let path_label = probed.as_deref().unwrap_or("unavailable");
         let label = format!(
-            "installation vs what the tool would write now (Lock tool `{locked}`, PATH `{probed}`)"
+            "installation vs what the tool would write now (Lock tool `{locked}`, PATH `{path_label}`)"
         );
+        let baseline_tag = probed
+            .as_deref()
+            .map(|p| format!("tool@{p}"))
+            .unwrap_or_else(|| "tool@(probe unavailable)".to_string());
         let (body, stat) = tree_diff::diff_skill_trees(
             baseline.path(),
             install_path,
-            &format!("tool@{probed}"),
+            &baseline_tag,
             "installation",
             full_patch,
         )?;
-        let note = if reason == "tool currency" {
-            Some(format!(
-                "Tool currency: Installation still matches the Lock; PATH tool is `{probed}` (Lock observed `{locked}`)."
-            ))
-        } else {
-            None
-        };
+        let note = probe_note.or_else(|| {
+            if reason == "tool currency" {
+                probed.as_ref().map(|p| {
+                    format!(
+                        "Tool currency: Installation still matches the Lock; PATH tool is `{p}` (Lock observed `{locked}`)."
+                    )
+                })
+            } else {
+                None
+            }
+        });
         Ok(DriftDiffReport {
             name: name.to_string(),
             reason: reason.to_string(),
@@ -760,7 +800,7 @@ fn upstream_cmd_meta(
     rec: &InstallationLock,
     installed_hash: Option<String>,
     locked_tool: &str,
-    probed_tool: &str,
+    probed_tool: Option<&str>,
 ) -> Result<(DriftDiffVersions, DriftDiffDates)> {
     let config = app.load_scope_config()?;
     let install_path = skill::skill_dir(&app.scope_skills_root(&config), name);
@@ -775,7 +815,7 @@ fn upstream_cmd_meta(
         installed_hash,
         catalog_main_rev: None,
         catalog_main_matches_lock: None,
-        probed_tool_rev: Some(probed_tool.to_string()),
+        probed_tool_rev: probed_tool.map(|s| s.to_string()),
     };
     let dates = DriftDiffDates {
         lock_rev_commit: None,
