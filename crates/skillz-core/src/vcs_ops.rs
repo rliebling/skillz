@@ -293,7 +293,9 @@ pub fn fetch_remote(repo: &Path, remote: &str) -> Result<()> {
                 warn_skip_fetch(repo, remote, git_has_any_remote(repo));
                 return Ok(());
             }
-            let _ = run_git_quiet(repo, &["fetch", remote, "--prune"]);
+            if let Err(e) = run_git_quiet(repo, &["fetch", remote, "--prune"]) {
+                warn_fetch_failed(repo, remote, &e);
+            }
             Ok(())
         }
         Some(Vcs::Jj) => {
@@ -301,7 +303,9 @@ pub fn fetch_remote(repo: &Path, remote: &str) -> Result<()> {
                 warn_skip_fetch(repo, remote, jj_has_any_remote(repo));
                 return Ok(());
             }
-            let _ = run_jj_quiet(repo, &["git", "fetch", "--remote", remote]);
+            if let Err(e) = run_jj_quiet(repo, &["git", "fetch", "--remote", remote]) {
+                warn_fetch_failed(repo, remote, &e);
+            }
             Ok(())
         }
         None => Ok(()),
@@ -322,6 +326,27 @@ fn warn_skip_fetch(repo: &Path, remote: &str, has_any: bool) {
         )
     };
     soft_warn(key, message);
+}
+
+fn warn_fetch_failed(repo: &Path, remote: &str, err: &SkillzError) {
+    let path = repo.display();
+    let detail = fetch_fail_detail(err);
+    soft_warn(
+        format!("fetch-failed:{path}"),
+        format!("library at {path} could not fetch from `{remote}`: {detail}"),
+    );
+}
+
+fn fetch_fail_detail(err: &SkillzError) -> String {
+    match err {
+        SkillzError::Message(m) => m
+            .rsplit_once(": ")
+            .map(|(_, d)| d.trim())
+            .filter(|d| !d.is_empty())
+            .unwrap_or(m.as_str())
+            .to_string(),
+        _ => err.to_string(),
+    }
 }
 
 /// True if `rev` is an ancestor of Library main (inclusive).
@@ -1101,6 +1126,37 @@ mod tests {
     }
 
     #[test]
+    fn fetch_remote_failure_warns_once_git() {
+        let _guard = SOFT_WARN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_soft_warns_for_test();
+        let tmp = temp_dir();
+        let repo = tmp.path().join("lib");
+        init_git_repo(&repo).unwrap();
+        run(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://127.0.0.1:9/skillz-fetch-remote-test-invalid",
+            ],
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            fetch_remote(&repo, "origin").unwrap();
+        }
+
+        let msgs = msgs_for(&repo);
+        assert_eq!(msgs.len(), 1, "expected one soft warn, got {msgs:?}");
+        assert!(
+            msgs[0].contains("could not fetch from `origin`"),
+            "unexpected message: {}",
+            msgs[0]
+        );
+    }
+
+    #[test]
     fn fetch_remote_no_remotes_warns_once_git() {
         let _guard = SOFT_WARN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_soft_warns_for_test();
@@ -1148,6 +1204,41 @@ mod tests {
         assert_eq!(msgs.len(), 1, "expected one soft warn, got {msgs:?}");
         assert!(
             msgs[0].contains("no `main` or `master` branch"),
+            "unexpected message: {}",
+            msgs[0]
+        );
+    }
+
+    #[test]
+    fn fetch_remote_failure_warns_once_jj() {
+        if !which_bin("jj") {
+            return;
+        }
+        let _guard = SOFT_WARN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_soft_warns_for_test();
+        let tmp = temp_dir();
+        let repo = tmp.path().join("lib");
+        init_jj_colocate(&repo).unwrap();
+        run_jj(
+            &repo,
+            &[
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "https://127.0.0.1:9/skillz-fetch-remote-test-invalid",
+            ],
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            fetch_remote(&repo, "origin").unwrap();
+        }
+
+        let msgs = msgs_for(&repo);
+        assert_eq!(msgs.len(), 1, "expected one soft warn, got {msgs:?}");
+        assert!(
+            msgs[0].contains("could not fetch from `origin`"),
             "unexpected message: {}",
             msgs[0]
         );
