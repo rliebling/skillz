@@ -37,6 +37,81 @@ pub(crate) fn soft_warn_messages_for_test() -> Vec<String> {
     }
 }
 
+#[cfg(test)]
+mod materialize_test_hooks {
+    use std::sync::Mutex;
+
+    use crate::SkillzError;
+
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    struct Hook {
+        skill_rel: String,
+        fail_on_call: usize,
+        call_count: usize,
+    }
+
+    pub fn reset() {
+        match HOOK.lock() {
+            Ok(mut g) => *g = None,
+            Err(e) => *e.into_inner() = None,
+        }
+    }
+
+    /// Fail materialize for `skill_rel` on the Nth matching call (1-based).
+    pub fn fail_on_call_for_skill(skill_rel: &str, n: usize) {
+        let hook = Hook {
+            skill_rel: skill_rel.to_string(),
+            fail_on_call: n,
+            call_count: 0,
+        };
+        match HOOK.lock() {
+            Ok(mut g) => *g = Some(hook),
+            Err(e) => *e.into_inner() = Some(hook),
+        }
+    }
+
+    pub fn maybe_inject_fail(skill_rel: &str) -> Option<SkillzError> {
+        let mut guard = match HOOK.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let hook = guard.as_mut()?;
+        if hook.skill_rel != skill_rel {
+            return None;
+        }
+        hook.call_count += 1;
+        if hook.call_count == hook.fail_on_call {
+            Some(SkillzError::Message(
+                "injected materialize failure for test".into(),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+static MATERIALIZE_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn materialize_test_hook_lock(
+) -> std::sync::MutexGuard<'static, ()> {
+    MATERIALIZE_HOOK_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_materialize_test_hooks() {
+    materialize_test_hooks::reset();
+}
+
+#[cfg(test)]
+pub(crate) fn test_materialize_fail_on_call_for_skill(skill_rel: &str, n: usize) {
+    materialize_test_hooks::fail_on_call_for_skill(skill_rel, n);
+}
+
 pub struct BranchCommit {
     pub branch: String,
     pub rev: String,
@@ -932,6 +1007,10 @@ pub fn materialize_tree_at_rev(
     skill_rel: &str,
     dest: &Path,
 ) -> Result<()> {
+    #[cfg(test)]
+    if let Some(e) = materialize_test_hooks::maybe_inject_fail(skill_rel) {
+        return Err(e);
+    }
     let paths: Vec<String> = list_paths_at_rev(repo, rev, skill_rel)?
         .into_iter()
         .filter(|p| p.starts_with(skill_rel))

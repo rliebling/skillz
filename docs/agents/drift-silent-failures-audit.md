@@ -16,7 +16,7 @@ Legend: **Keep** = intentional filter; **Fix** = infrastructure failure should w
 | Tool currency — drift diff | `drift_diff.rs` `examine_upstream_cmd_provided` | probe err → omit probed rev, note + label `unavailable` | **Fixed** | **z-4ib.1** |
 | Branch / pending review | `lib.rs` `classify_branch_lock` | `branch: None` → skip; merged rev → `Ok(None)` | **Keep** | — |
 | Branch / pending review — VCS | same | `ensure_rev`, registry errors propagate | **Keep** | — |
-| Drift diff — owned main preview | `drift_diff.rs` `examine_owned_update_preview` | `let _ = materialize_tree_at_rev(...)` then diff | **Fix** | **z-4ib.3** |
+| Drift diff — owned main preview | `drift_diff.rs` `examine_owned_update_preview` | skip preview + `soft_warn` on materialize failure | **Fixed** | **z-4ib.3** |
 | Drift diff — baseline | `drift_diff.rs` `resolve_owned_baseline` | `let _ = ensure_rev`; materialize only if `is_ok()` | **Keep** (fallback to checkout) | — |
 | Drift diff — metadata | `drift_diff.rs` `owned_meta` | `main_rev(...).ok()` hides VCS errors | **Fix** (minor) | **z-4ib.3** |
 | jj/git — list at rev | `vcs_ops.rs` `list_paths_at_rev` | `infer_vcs` `None` → empty vec | **Keep** (non-VCS libs) | — |
@@ -53,9 +53,7 @@ Skipping when `branch` is absent (main locks) or when `is_ancestor_of_main` is c
 
 ### Drift diff owned preview (`examine_owned_update_preview`)
 
-Discarding materialize errors diffs installation against an **empty** temp tree, producing a dramatic but wrong “what update would take” section while stale-lock row may still appear from `classify_owned_stale_lock`.
-
-**Recommendation:** Omit the main preview section on materialize failure and add a one-line note; or reuse the same warning key as stale-lock classification.
+On materialize failure, the update-preview section is omitted, `note` includes `Update preview skipped: …`, and `soft_warn` reuses the stale-lock materialize key (`owned-stale-lock-materialize:{library}:{skill}`).
 
 ### VCS helpers
 

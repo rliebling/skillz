@@ -5934,6 +5934,101 @@ mod tests {
     }
 
     #[test]
+    fn owned_stale_lock_drift_diff_skips_preview_on_materialize_failure() {
+        use crate::vcs_ops::{
+            clear_soft_warns_for_test, materialize_test_hook_lock,
+            reset_materialize_test_hooks, soft_warn_messages_for_test,
+            test_materialize_fail_on_call_for_skill,
+        };
+
+        let _hook_guard = materialize_test_hook_lock();
+        reset_materialize_test_hooks();
+        clear_soft_warns_for_test();
+        let fx = Fixture::new();
+        let lib = fx.libs_dir.join("personal");
+        fx.app()
+            .library_init(&lib, "personal", false)
+            .unwrap();
+        vcs_ops::init_git_repo(&lib).unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("grill-preview-skip", &[]).unwrap();
+        fx.app()
+            .libcommit_authored("grill-preview-skip", "personal", &[])
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "v1"])
+            .status()
+            .unwrap();
+
+        let lib_skill = lib.join("skills/grill-preview-skip/SKILL.md");
+        fs::write(
+            &lib_skill,
+            fs::read_to_string(&lib_skill).unwrap() + "\n# library v2\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "add", "."])
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", lib.to_str().unwrap(), "commit", "-m", "v2"])
+            .status()
+            .unwrap();
+
+        // First materialize (stale-lock classify) succeeds; second (update preview) fails.
+        test_materialize_fail_on_call_for_skill("skills/grill-preview-skip", 2);
+
+        let reports = fx
+            .app()
+            .drift_diff_reports(&["grill-preview-skip".into()], true)
+            .unwrap();
+        reset_materialize_test_hooks();
+
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert!(report.reason.contains("stale lock"));
+        let preview_label = "what `update` would take";
+        assert!(
+            !report.sections.iter().any(|s| s.label.contains(preview_label)),
+            "must not show main preview diff when materialize fails: {:?}",
+            report.sections
+        );
+        let note = report.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("Update preview skipped"),
+            "expected skip note in text/json note field: {note:?}"
+        );
+        assert!(
+            !report
+                .sections
+                .iter()
+                .any(|s| s.body.contains("--- /dev/null") && s.body.contains("SKILL.md")),
+            "must not diff installation against empty tree"
+        );
+
+        let json = serde_json::to_value(report).unwrap();
+        let json_note = json.get("note").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            json_note.contains("Update preview skipped"),
+            "json note must match text skip: {json_note:?}"
+        );
+
+        let warns = soft_warn_messages_for_test();
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("update preview") && w.contains("grill-preview-skip")),
+            "expected update-preview materialize warning: {warns:?}"
+        );
+    }
+
+    #[test]
     fn github_stale_lock_soft_drift_diff_and_hash_stays_drift() {
         let fx = Fixture::new();
         fx.app()
@@ -6087,9 +6182,18 @@ mod tests {
         assert_eq!(reports.len(), 1);
         let text = reports[0].render_text();
         assert!(text.contains("pending review"));
-        assert!(text.contains("what `update` would take"));
         assert!(text.contains("branch"));
-        assert!(!reports[0].sections.is_empty(), "{text}");
+        assert!(
+            text.contains("Update preview skipped"),
+            "skill not on main yet: preview must not diff against empty tree: {text}"
+        );
+        assert!(
+            !reports[0]
+                .sections
+                .iter()
+                .any(|s| s.label.contains("what `update` would take")),
+            "{text}"
+        );
         assert_eq!(
             fs::read_to_string(&install_path).unwrap(),
             before,

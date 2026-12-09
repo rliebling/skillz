@@ -301,7 +301,7 @@ impl App {
             ))
         })?;
         let skill_rel = format!("{SKILLS_DIR}/{}", item.name);
-        let note = owned_soft_note(&item.reason, rec, &versions);
+        let mut note = owned_soft_note(&item.reason, rec, &versions);
         let mut sections = Vec::new();
 
         if let Some(main_rev) = versions.catalog_main_rev.clone() {
@@ -309,27 +309,52 @@ impl App {
                 let temp = tempfile::tempdir().map_err(|e| {
                     SkillzError::Message(format!("tempdir for update preview: {e}"))
                 })?;
-                let _ = vcs_ops::materialize_tree_at_rev(
+                match vcs_ops::materialize_tree_at_rev(
                     &record.path,
                     &main_rev,
                     &skill_rel,
                     temp.path(),
-                );
-                let label = format!(
-                    "installation vs Library main ({skill_rel} @ {main_rev}) — what `update` would take"
-                );
-                let (body, stat) = tree_diff::diff_skill_trees(
-                    temp.path(),
-                    install_path,
-                    &format!("main@{main_rev}"),
-                    "installation",
-                    full_patch,
-                )?;
-                sections.push(DriftDiffSection {
-                    label,
-                    body,
-                    stat: Some(stat),
-                });
+                ) {
+                    Ok(()) => {
+                        let label = format!(
+                            "installation vs Library main ({skill_rel} @ {main_rev}) — what `update` would take"
+                        );
+                        let (body, stat) = tree_diff::diff_skill_trees(
+                            temp.path(),
+                            install_path,
+                            &format!("main@{main_rev}"),
+                            "installation",
+                            full_patch,
+                        )?;
+                        sections.push(DriftDiffSection {
+                            label,
+                            body,
+                            stat: Some(stat),
+                        });
+                    }
+                    Err(e) => {
+                        vcs_ops::soft_warn(
+                            format!(
+                                "owned-stale-lock-materialize:{}:{}",
+                                rec.library, item.name
+                            ),
+                            format!(
+                                "could not read owned skill `{}` on library `{}` main for update preview: {e}",
+                                item.name, rec.library
+                            ),
+                        );
+                        let skip = format!(
+                            "Update preview skipped: could not read owned skill on Library main ({e})."
+                        );
+                        match &mut note {
+                            Some(n) => {
+                                n.push('\n');
+                                n.push_str(&skip);
+                            }
+                            None => note = Some(skip),
+                        }
+                    }
+                }
             } else {
                 let main_path = record.path.join(&skill_rel);
                 if main_path.is_dir() {
