@@ -338,15 +338,12 @@ fn warn_fetch_failed(repo: &Path, remote: &str, err: &SkillzError) {
 }
 
 fn fetch_fail_detail(err: &SkillzError) -> String {
-    match err {
-        SkillzError::Message(m) => m
-            .rsplit_once(": ")
-            .map(|(_, d)| d.trim())
-            .filter(|d| !d.is_empty())
-            .unwrap_or(m.as_str())
-            .to_string(),
-        _ => err.to_string(),
-    }
+    let SkillzError::Message(m) = err;
+    m.rsplit_once(": ")
+        .map(|(_, d)| d.trim())
+        .filter(|d| !d.is_empty())
+        .unwrap_or(m.as_str())
+        .to_string()
 }
 
 /// True if `rev` is an ancestor of Library main (inclusive).
@@ -956,13 +953,24 @@ pub fn list_paths_at_rev(repo: &Path, rev: &str, prefix: &str) -> Result<Vec<Str
                 .collect())
         }
         Some(Vcs::Jj) => {
+            // `-T path` concatenates multiple files with no separator; newline template keeps
+            // repo-relative paths parseable (including with `jj -R` from another cwd).
+            const JJ_PATH_TEMPLATE: &str = r#"path ++ "\n""#;
             let fileset = jj_repo_relative_fileset(prefix);
             let out = if fileset.is_empty() {
-                stdout_jj(repo, &["file", "list", "-r", rev, "-T", "path"])?
+                stdout_jj(repo, &["file", "list", "-r", rev, "-T", JJ_PATH_TEMPLATE])?
             } else {
                 stdout_jj(
                     repo,
-                    &["file", "list", "-r", rev, "-T", "path", &fileset],
+                    &[
+                        "file",
+                        "list",
+                        "-r",
+                        rev,
+                        "-T",
+                        JJ_PATH_TEMPLATE,
+                        &fileset,
+                    ],
                 )?
             };
             Ok(out
@@ -1303,13 +1311,18 @@ mod tests {
         init_jj_colocate(&repo).unwrap();
         fs::create_dir_all(repo.join("skills/foo")).unwrap();
         fs::write(repo.join("skills/foo/SKILL.md"), "hi").unwrap();
+        fs::write(repo.join("skills/foo/extra.md"), "more").unwrap();
         run_jj(&repo, &["describe", "-m", "init"]).unwrap();
         run_jj(&repo, &["bookmark", "set", "main", "-r", "@"]).unwrap();
         run_jj(&repo, &["new"]).unwrap();
         let rev = main_rev(&repo).unwrap();
 
         let paths = list_paths_at_rev(&repo, &rev, "skills/foo").unwrap();
-        assert_eq!(paths, ["skills/foo/SKILL.md"]);
+        assert_eq!(
+            paths,
+            ["skills/foo/SKILL.md", "skills/foo/extra.md"],
+            "jj file list must not concatenate paths into one line"
+        );
 
         let bytes = read_blob_at_rev(&repo, &rev, "skills/foo/SKILL.md").unwrap();
         assert_eq!(bytes, b"hi");
