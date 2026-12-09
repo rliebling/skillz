@@ -2386,22 +2386,38 @@ impl App {
     }
 
     fn availability_for(&self, config: &ProjectConfig, name: &str) -> Availability {
+        let skill_md = |root: &Path| skill::skill_dir(root, name).join("SKILL.md").is_file();
         let mut avail = Availability::default();
-        let project_skill = skill::skill_dir(&self.scope_skills_root(config), name);
-        avail.project = project_skill.join("SKILL.md").is_file();
-        avail.user = self
-            .paths
-            .user_skills_dir()
-            .join(name)
-            .join("SKILL.md")
-            .is_file();
-        for rel in [".agents/skills", ".cursor/skills", ".claude/skills"] {
-            if rel == config.skills_dir {
-                continue;
-            }
-            let path = self.paths.cwd.join(rel).join(name).join("SKILL.md");
-            if path.is_file() {
+        if self.scope == Scope::User {
+            let user_root = self.scope_skills_root(config);
+            avail.user = skill_md(&user_root);
+            let user_root = user_root
+                .canonicalize()
+                .unwrap_or_else(|_| user_root.clone());
+            for rel in [".agents/skills", ".cursor/skills", ".claude/skills"] {
+                let home_skill = self.paths.home_dir.join(rel);
+                if !skill_md(&home_skill) {
+                    continue;
+                }
+                let home_skill = home_skill
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.paths.home_dir.join(rel));
+                if home_skill == user_root {
+                    continue;
+                }
                 avail.other_roots.push(rel.to_string());
+            }
+        } else {
+            avail.project = skill_md(&self.scope_skills_root(config));
+            avail.user = skill_md(&self.paths.user_skills_dir());
+            for rel in [".agents/skills", ".cursor/skills", ".claude/skills"] {
+                if rel == config.skills_dir {
+                    continue;
+                }
+                let path = self.paths.cwd.join(rel).join(name).join("SKILL.md");
+                if path.is_file() {
+                    avail.other_roots.push(rel.to_string());
+                }
             }
         }
         avail
@@ -5375,6 +5391,76 @@ mod tests {
             .join(".agents/skills/demo/SKILL.md")
             .is_file());
         assert!(user.detect_drift().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_user_scope_availability_excludes_project_and_cwd_roots() {
+        let fx = Fixture::new();
+        fx.app()
+            .library_init(&fx.libs_dir.join("personal"), "personal", false)
+            .unwrap();
+        fx.app()
+            .project_init(&["personal".into()], None)
+            .unwrap();
+        fx.app().skill_new("grilling", &[]).unwrap();
+        fx.app().libcommit_authored("grilling", "personal", &[]).unwrap();
+
+        let write_skill = |root: &Path| {
+            fs::create_dir_all(root.join("grilling")).unwrap();
+            fs::write(
+                root.join("grilling/SKILL.md"),
+                "---\nname: grilling\n---\n",
+            )
+            .unwrap();
+        };
+        write_skill(&fx.home_dir.join(".agents/skills"));
+        write_skill(&fx.project_dir.join(".agents/skills"));
+
+        let project_rows = fx.app().list_skills(None, &[], false, false).unwrap();
+        let grilling = project_rows
+            .iter()
+            .find(|r| r.entry.name == "grilling")
+            .expect("grilling in project list");
+        assert!(grilling.availability.project);
+        assert!(grilling.availability.user);
+        assert!(grilling.availability.other_roots.is_empty());
+        assert_eq!(grilling.availability.summary(), "project,user");
+
+        let user = fx.app().with_scope(Scope::User);
+        user.user_init(&["personal".into()]).unwrap();
+        let user_rows = user.list_skills(None, &[], false, false).unwrap();
+        let grilling = user_rows
+            .iter()
+            .find(|r| r.entry.name == "grilling")
+            .expect("grilling in user list");
+        assert!(!grilling.availability.project);
+        assert!(grilling.availability.user);
+        assert!(
+            grilling
+                .availability
+                .other_roots
+                .iter()
+                .all(|r| r != ".agents/skills"),
+            "cwd/project .agents/skills must not appear: {:?}",
+            grilling.availability
+        );
+        assert_eq!(grilling.availability.summary(), "user");
+
+        fs::create_dir_all(fx.home_dir.join(".cursor/skills/grilling")).unwrap();
+        fs::write(
+            fx.home_dir.join(".cursor/skills/grilling/SKILL.md"),
+            "---\nname: grilling\n---\n",
+        )
+        .unwrap();
+        let user_rows = user.list_skills(None, &[], false, false).unwrap();
+        let grilling = user_rows
+            .iter()
+            .find(|r| r.entry.name == "grilling")
+            .unwrap();
+        assert_eq!(
+            grilling.availability.summary(),
+            "user,.cursor/skills"
+        );
     }
 
     #[test]
